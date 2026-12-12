@@ -259,13 +259,14 @@ def test_identity_attached_by_nearest_ancestor(env):
 # ───────── /private/tmp/claude-uid 根 ─────────
 
 @pytest.fixture
-def ptmp(monkeypatch):
-    """假的 /private/tmp：放在真实家目录之外（/var/folders），免得被“他人用户目录”规则抢先命中。"""
-    import shutil
-    import tempfile
-    d = os.path.realpath(tempfile.mkdtemp(prefix="v06tmp-"))
-    yield Path(d)
-    shutil.rmtree(d, ignore_errors=True)
+def ptmp(env, monkeypatch, tmp_path_factory):
+    """模拟并列的用户根与临时根，TMPDIR 在 /Users 下时也能测到临时目录规则。"""
+    users = env.home.parent
+    monkeypatch.setattr(protect, "USERS_ROOT", str(users))
+    outside = tmp_path_factory.mktemp("v06temp").resolve()
+    assert users not in outside.parents
+    assert "他人用户目录" in protect.protected_reason(str(users / "another-user"))
+    return outside
 
 
 def test_claude_tmp_root_added_and_protected(env, ptmp, monkeypatch):

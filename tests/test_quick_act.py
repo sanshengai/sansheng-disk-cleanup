@@ -542,12 +542,21 @@ def test_keep_names_and_purge_orphan_and_all(world, monkeypatch):
     # 孤儿 .待删-YYYYMMDD：原文件还在时不删；无授权提前删拒；原文件消失 + 授权后删掉
     odir = world["work"] / "orphans"
     live_mp4 = mk(str(odir / "c01.mp4"))
-    q_mp4 = mk(str(odir / "c01.mp4.待删-20261110"))
+    # 固定隔离日及写入时间的相对关系，避免执行日期变化导致误判。
+    import datetime as dt
+    isolated = dt.datetime.now(dt.timezone(dt.timedelta(hours=8))) - dt.timedelta(days=10)
+    q_mp4 = mk(str(odir / ("c01.mp4.待删-" + isolated.strftime("%Y%m%d"))))
+    early = (isolated - dt.timedelta(days=1)).timestamp()
+    os.utime(q_mp4, (early, early))
     with pytest.raises(SystemExit):
         qa.main(["purge", "--orphan-scan", str(odir), "--days", "0"])
     qa.main(["purge", "--orphan-scan", str(odir), "--days", "0", "--user-text", "清理 .待删-"])
     assert os.path.exists(q_mp4)   # 原路径 c01.mp4 还在，不能删
     os.remove(live_mp4)
+    os.utime(q_mp4, None)
+    qa.main(["purge", "--orphan-scan", str(odir), "--days", "0", "--user-text", "清理 .待删-"])
+    assert os.path.exists(q_mp4)  # 隔离后发生写入，不能删
+    os.utime(q_mp4, (early, early))
     qa.main(["purge", "--orphan-scan", str(odir), "--days", "0", "--user-text", "清理 .待删-"])
     assert not os.path.exists(q_mp4)
 
