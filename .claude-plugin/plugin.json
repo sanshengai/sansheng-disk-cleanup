@@ -1,7 +1,7 @@
 {
   "name": "sansheng-disk-cleanup",
   "description": "macOS disk cleanup for heavy AI users: fast read-only triage (including AI agent sessions, caches, worktrees and large directories), free-form investigation, and sealed safe execution with verified space accounting.",
-  "version": "0.15.3",
+  "version": "1.0.0",
   "license": "MIT",
   "author": {
     "name": "叁笙 (sansheng)"

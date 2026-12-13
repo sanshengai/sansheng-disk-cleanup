@@ -2,6 +2,8 @@
 
 ## [未发布]
 
+## [1.0.0] -- 2026-12-13
+
 **⚠ 破坏性变更**
 
 - **全面精简架构，移除离线 HTML 看板、长问卷与重型旧管线**：移除 `scan.py`、`plan.py`、`act.py`、`setup_q.py`、`report.py`、`memory.py`、`prefs.py`、`peek.py`、`feedback.py`、HTML 模板与截图、二维码库、固定知识卡目录以及单用途检查点脚本；统一收敛为「只读分档体检 `triage.py` + 自由深查对话拍板 + 统一安全执行器 `quick_act.py` + 配套工具（`clone_dedupe.py` / `cold_store.py` / `disk_watch.py` / `production_handoff.py`）」，减少对大模型推理的机械束缚，同时保留全部防误删安全底线。
