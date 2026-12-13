@@ -1,47 +1,31 @@
 ---
 name: sansheng-disk-cleanup
-description: 面向 AI 重度用户的 macOS 磁盘清理：判断 Agent 会话/生成图/工作树/构建与模型缓存能否清理，生成确认看板并复核释放。腾空间、磁盘满或阶段收尾时用。
+description: 面向 AI 重度用户的 macOS 磁盘清理：快速体检与自由深查（含 Agent 会话/生成图/工作树/构建与模型缓存），经对话确认后安全执行并复核实际释放。腾空间、磁盘满或阶段收尾时用。
 metadata:
   version: "0.15.3"
 ---
 
 # 叁笙清理
 
-把真正不再需要的东西找出来，讲清依据和后果，用户确认后安全执行，并实测释放了多少。不安装常驻软件，也不设定时任务。
+**模型负责查清与判断，脚本只负责采集事实与安全执行。** 不绑离线看板、不发长问卷、不做独立重型会话清理流程；先把磁盘实况查透，把常规占用与 AI Agent 会话历史一并纳入对话拍板，再走受保护执行器安全落地并核对实际释放。不装常驻进程、不设定时任务、不用 `sudo`。
 
-**少打扰用户**：扫描前不问问题；第一次使用发一页设置选择题（只发一次），之后大多数时候在对话里用一句话确认，要用户看的东西多时才发清理看板；确认后预演、试点、正式执行由脚本连着做完，只有出异常才停下来问。
+## 四条硬红线（任何场景不得绕过）
 
-**核心原则**：判断由你（Agent）根据证据来做，脚本只负责采集事实和安全执行。"多久没动""可以重新生成""没有会话文件"都不能单独作为删除理由（例外：triage 1 档白名单类别，可再生 + 无进程 + 静默期无写入三者同时成立即可）；每条建议写出来之前，都要先做引用检查。**用户的设置和你的记忆只改变“问不问、预填什么、进哪一档”，不改变“能不能放行”。** 完整准则见 [references/judgment.md](references/judgment.md)，必须先读。
+1. **本轮确认才执行**：只执行用户在当前对话里明确批准的范围；历史授权不覆盖新对象。只要求排查时，查完即止。
+2. **严守保护边界与删前复核**：`scripts/protect.py` 保护的系统/凭证/记忆/共享数据库、生产目录、运行中进程/App 占用、Git 跟踪文件及消费者引用均不得绕过；不用裸 `rm -rf`，不用 `sudo`（需 `sudo` 的系统快照或系统级缓存只给用户命令），**不推荐 `claude purge`**（会连带删记忆与配置）。
+3. **无盘外备份默认先隔离**：仅已登记可再生缓存与经盘外核对一致的对象可直接删除；其余过程件一律先改名隔离（`<名>.待删-YYYYMMDD`，满 7 天 `purge` 再删）。仅当用户原话同时明确写出路径/目录全名与直删意图时，才可用 `kind=verified_obsolete` 直接永久删除。同盘存档不算备份。
+4. **留痕与实测对账**：批量清理统一经 `scripts/quick_act.py` 执行（自动写清理日志、回执与恢复命令），完工报告同时给条目估算与 `/bin/df` 实测余量变化，说明 APFS 克隆、快照或并发任务导致的差额。
 
-生产任务可提交 [生产交付清单](references/production-handoff.md)，体检和执行复核会读取成品、仍需保留的原料、消费者与验收证据。分批汇报读取 `quick-space.jsonl`，并列说明条目估算、目标卷及 APFS 容器实际余量变化、保留原因。并发写入时，能单独归因给本任务的字节数可为未知。
+## 三步流程
 
-## 按目的进入
+1. **只读探明事实**：先运行 `python3 scripts/triage.py --out /tmp/sansheng-triage/now` 拿分档全景（覆盖可再生缓存、工作树、AI Agent 会话与历史、大目录与增长差额），再按需用只读命令自由深查疑点目录，回答“谁产的 / 做完没 / 还有谁在用 / 删后能否恢复”。
+2. **在对话里拍板**：将常规占用与 AI Agent 旧会话合并呈报，按风险分档列清体积、依据、后果和恢复办法，直接请用户一句话拍板或点名取舍。正在运行的并发 Agent 任务产生的过程件，优先由对应会话自行清理，不背后硬删。
+3. **安全执行与复核**：将已批准条目写成 `items.json`，通过 `scripts/quick_act.py plan` → `run --pilot` → `run` 执行（`--run` 放持久目录，不放 `/tmp`）。重复大文件需保留原路径时用 `scripts/clone_dedupe.py` 做 APFS 克隆去重；冷数据外移用 `scripts/cold_store.py`。
 
-- 只查容量或找大文件，先读[快速体检与本机保护配置](references/inventory-guide.md)。解释增长另看[增长调查与空间巡检](references/growth-guide.md)，查完即止。
-- 要提出处理方案，读[选择流程与交付方式](references/plan-guide.md)和[深查引用、备份与授权](references/evidence-guide.md)。没有执行授权时只给提案。
-- 执行前复核范围、消费者与备份，按[迁移、释放与执行复核](references/execute-guide.md)操作。对话确认不支持归档，归档只走看板。
-- 要恢复时先核对清理日志中的原路径、目标与恢复命令，查隔离目录或盘外副本，避免覆盖同名新文件。查不清时保留现场。
+## 按需查阅（渐进式披露）
 
-## 防误删红线（硬规则，优先于下文一切；2026-11-02 事故后加，见 [复盘](references/incident-20261102-production-dirs.md)）
-
-1. **生产目录默认保护**：本机配置 `triage-local.json` 的 `production_globs`（成品、正在生产的产品线目录），以及登记在 `ledger_globs`（如制作台账 sqlite）或被 `AGENTS.md`/交接文档引用的路径，只进“受保护·生产目录”展示档，**任何年龄、大小、命名（试做/重制/v1–v3/旧版）都不进可删档**。triage.py `is_production()`/`apply_red_lines()` 已实现。
-2. **引用检查是删前必做**：工作区（`work_root`）内任何候选，用 `rg -l -F` 搜目录名、绝对路径、`~` 路径、工作区相对路径，范围 `AGENTS.md`、`README*.md`、`ref_doc_extra`、`*.json` 台账、脚本（`*.py/*.sh/*.ps1/*.mjs/*.js/*.ts`）与 `SKILL.md`，外加 `rg -a` 搜 `ledger_globs` 登记文件。命中分两类：**消费者**（脚本、Agent/Skill 指令、README、非快照配置）命中或超时 → “被引用·需逐项问用户”档，不给删除命令；**只是历史记录提到**（本 Skill 往期报告、快照比对清单、前后对照 json、回执、日志、records/）不算依赖，只在说明里写“仅历史记录提到 N 处”（`triage.split_ref_hits()`）。triage.py `reference_hits()` 已实现；手工处理 scan.py/plan.py 候选时也必须照跑一遍。
-3. **只有可再生的才能“清”**：缓存、构建产物、重复下载、node_modules、venv、derived/中间件，可按常规批准删除。人做的成品、素材、配音、音乐、拍摄/渲染成片一律算“搬走”不算“清理”，需要用户**逐项**批准，批准话术里写出目录全名。
-4. **备份检查**：只有盘外备份才算“可恢复”——盘外备份台账（`offdisk_backup.state`，键为工作区相对路径）列有它，或外接盘归档经核对存在。**同盘存档不是备份。** triage.py `backup_status()` 只读给出结果（外接盘需人工核对）。
-5. **清理日志**：每次真实删除**之前和之后**都追加到清理日志（`cleanup_log`，默认 `~/.sansheng/disk-cleanup/cleanup-log.md`）：时间、路径、大小、存档路径、恢复命令、谁要求的。其他 Agent 找不到文件时被指向这份日志（**把“文件不见了先查清理日志”写进共享 AGENTS.md**，否则别的 Agent 只会报“删除者未查明”）。`quick_act.py` 自动写前后两行。
-6. **隔离期**：没有盘外备份的非缓存内容，先改名为 `<名>.待删-YYYYMMDD`（同卷、瞬时、可撤销），等 7 天无人反馈再删。纯缓存与已核对盘外备份的除外。`quick_act.py` 对 `kind=process` 强制走隔离，`purge` 满期才删。
-7. **核查其他 Agent 是否在用**（见 [复盘](references/incident-20261103-active-agent-evidence.md)）：清理前查近期提交、其他 Agent 对话、已跟踪脚本和代码引用。用户已经授权处理明确范围（包括「把上面列出的剩余项清理掉」）时，直接使用原话和 `--isolate-authorized`。其他会话仅提到过程件路径时记入执行计划，按可恢复的隔离流程处理，无需让用户复述路径。实际占用、近期写入、代码引用等检查仍按执行器规则处理。
-8. **收尾报告**：删除后在最终回复里给出每项的确切恢复命令（如 `tar -xzf <存档> -C <原上级目录>` 或 `mv <名>.待删-YYYYMMDD <名>`）。
-
-## 硬约束
-
-- 只有用户在本轮明确选择的才能执行：对话里回复了提案中的某一档，或发来看板清单。历史授权不覆盖新的对象，“打开看板”“看了提案”都不等于授权。
-- 项目台账、设置页答案、待确认规则和记忆都**不能单独作为删除依据**，也不能替代副本核对、交付证据、引用检查、进程与 24 小时改动检查；最激进的一整套设置取下来，也不该有任何卡从 `decide` 变 `clean`。唯一更严的方向是“别碰”和“永不读”。
-- 读取：用户的文件只经 `peek.py` 读；`never` 类（钥匙串、浏览器登录数据、密钥、`.env`、密码库等）任何设置都读不了；读了就留痕。
-- 保护名单由 `scripts/protect.py` 强制执行，不得绕过，也不得用 shell 的 `rm -rf`。第 1 档白名单缓存目录唯一允许的通用写法是 `/usr/bin/find -x DIR -mindepth 1 -delete`，且必须在独立的检查命令之后、用户批准之后执行。不在封存计划里的路径一律不动。
-- 原生清理命令优先（`sdkmanager --uninstall`、`codex delete`、`hf cache rm`、`brew cleanup`、`npm cache clean --force`、`uv cache clean`/`uv cache prune`、`pip cache purge`），它们不进废纸篓、不归档。**不要推荐 `claude purge`**：它会连记忆与配置一起删，`protect.py` 有意不登记它。工具自带的保留设置写进 `governance`，经用户同意后再改。
-- 聊天软件（微信、企业微信等）的记录，只引导用户使用软件内的清理入口；云盘文件夹只给“只留云端”的官方做法。
-- 需要 sudo 的对象（本地快照、系统级缓存）自己不用 sudo，只合成一两行命令交给用户执行。
-- 汇报时说明覆盖率和跳过的部分，不要把“扫描完成”说成“全盘清理完成”。
-
-业务资料还应区分原件、转换版、内嵌附件与历史导出，先测重复量和无损压缩潜力，不按文件夹名称或目标体积猜可删量。旧媒体、HEIC 和 PDF 副本有原路径依赖时，可按 [agent-artifacts.md](references/agent-artifacts.md) 评估 APFS 共享块。它会改变 inode；不用于资源库、同步目录或活动素材，先试点再分批实测，不能把名义重复体积当成已释放。
+- **排查空间去向与并发原则**（`triage.py` 参数、APFS `df` vs `du` 差额、多 Agent 并发自清、本机配置）：读 [references/investigation.md](references/investigation.md)
+- **涵盖 AI Agent 会话与历史清理**（Claude Code / Codex / Antigravity / Grok / Cursor 位置、安全红线与自由筛查法）：读 [references/agent-sessions.md](references/agent-sessions.md)
+- **执行、隔离、恢复与辅助工具**（`quick_act.py` 清单格式、`purge`、恢复核对、`clone_dedupe.py`、`cold_store.py`、`disk_watch.py`）：读 [references/execution.md](references/execution.md)
+- **生产任务交付清单协议**（`production-handoff.json` 与 `quick-space.jsonl` 空间观测）：读 [references/production-handoff.md](references/production-handoff.md)
+- **本机保护与盘外备份配置示例**：见 [references/triage-local.example.json](references/triage-local.example.json)

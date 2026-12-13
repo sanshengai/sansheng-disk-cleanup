@@ -1,4 +1,4 @@
 interface:
   display_name: "叁笙清理"
-  short_description: "AI 重度用户的磁盘清理：按用途证据判断会话、生成图、中间稿与缓存，看板选择后复核执行"
-  default_prompt: "使用 $sansheng-disk-cleanup 扫描这台电脑，找出真正不再需要的大占用并生成清理选择看板。"
+  short_description: "面向 AI 重度用户的 macOS 磁盘清理：快速体检与自由深查（含 Agent 会话与缓存），对话确认后安全执行并实测释放"
+  default_prompt: "使用 $sansheng-disk-cleanup 体检这台电脑的磁盘占用（含 AI Agent 会话与大目录），查清原因后给我清理方案。"

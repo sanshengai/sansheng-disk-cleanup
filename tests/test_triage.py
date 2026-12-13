@@ -30,7 +30,9 @@ def test_tier1_commands_native_and_no_bare_rm():
     assert "rm -rf" not in cmd and "rm -rf" not in chk
     assert cmd == "/usr/bin/find -x '/Users/a/Library/Caches/Foo Bar' -mindepth 1 -delete"
     assert "-delete" not in chk and "-print -quit" in chk   # 检查与删除分开
-    assert "node_compile_cache.py" in triage.tier1_commands("node 编译缓存", "/t/node-compile-cache")[1]
+    nc_chk, nc_cmd = triage.tier1_commands("node 编译缓存", "/t/node-compile-cache")
+    assert "rm -rf" not in nc_cmd and nc_cmd == "/usr/bin/find -x /t/node-compile-cache -mindepth 1 -delete"
+    assert "-delete" not in nc_chk
 
 
 def test_new_tier1_locations_listed():
@@ -248,7 +250,8 @@ def test_split_children_chrome_clone_matching(tmp_path, monkeypatch):
     ok, held = triage.split_children(ctx, it, 6, 1, starts=[50010.0])   # 运行中的 Chrome 对应 BBB
     assert [os.path.basename(o["path"]) for o in ok] == ["code_sign_clone.AAA"]
     assert [os.path.basename(h["path"]) for h in held] == ["code_sign_clone.BBB"]
-    assert "chrome_clones.py" in ok[0]["command"]
+    assert ok[0]["command"].startswith("/usr/bin/find -x ") and ok[0]["command"].endswith(" -delete")
+    assert "rm -rf" not in ok[0]["command"]
     assert triage.held_summary(held) == "逐份判断：1 份" + held[0]["reason"]
     assert "运行中的 Chrome" in held[0]["reason"]
     both = [{"reason": "x"}, {"reason": "x"}, {}]
@@ -728,3 +731,78 @@ def test_ref_ignore_prunes_ignored_artifacts_and_shadow_copies_only(tmp_path, mo
     monkeypatch.setattr(triage, "COWORK", str(plain))
     monkeypatch.setattr(triage, "_REF_CACHE", {})
     assert triage.reference_hits(str(plain / "missing-dir")) == []
+
+
+def test_agent_sessions_probe_positive_negative_and_empty(tmp_path):
+    # 空家目录返回空列表，不报错
+    empty_home = tmp_path / "empty-home"
+    empty_home.mkdir()
+    assert triage.agent_sessions(home=str(empty_home), procs=[], min_mb=0.001) == []
+
+    # 构造多 Agent 会话、生成图、共享 SQLite 与小目录/软链反例
+    home = tmp_path / "home"
+    for rel, size in (
+        (".claude/projects/proj-a/old.jsonl", 120_000),
+        (".codex/sessions/2026/01/rollout.jsonl", 200_000),
+        (".codex/generated_images/img1.png", 150_000),
+        (".codex/state_5.sqlite", 90_000),
+        (".gemini/antigravity-cli/brain/conv-1/log.txt", 180_000),
+        (".grok/sessions/work-1/sess.json", 110_000),
+    ):
+        fp = home / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_bytes(b"x" * size)
+
+    # 反例 1：低于阈值的目录不列出（Cursor workspaceStorage 仅 1KB）
+    tiny = home / "Library/Application Support/Cursor/User/workspaceStorage/ws1/a"
+    tiny.parent.mkdir(parents=True, exist_ok=True)
+    tiny.write_bytes(b"x" * 1024)
+
+    # 反例 2：符号链接不纳入盘点
+    real_dir = tmp_path / "outside"
+    real_dir.mkdir()
+    (real_dir / "big").write_bytes(b"y" * 200_000)
+    (home / ".codex/archived_sessions").symlink_to(real_dir)
+
+    sizes = {
+        str(home / ".claude/projects"): 120_000,
+        str(home / ".codex/sessions"): 200_000,
+        str(home / ".codex/generated_images"): 150_000,
+        str(home / ".gemini/antigravity-cli/brain"): 180_000,
+        str(home / ".grok/sessions"): 110_000,
+        str(home / "Library/Application Support/Cursor/User/workspaceStorage"): 1024,
+    }
+    rows = triage.agent_sessions(
+        home=str(home),
+        procs=["/opt/homebrew/bin/codex", "/usr/bin/zsh"],
+        min_mb=0.05,
+        size_fn=lambda p: sizes.get(p, 0),
+    )
+    by_path = {r["path"]: r for r in rows}
+    assert str(home / ".claude/projects") in by_path
+    assert str(home / ".codex/sessions") in by_path
+    assert str(home / ".codex/generated_images") in by_path
+    assert str(home / ".codex/state_5.sqlite") in by_path
+    assert str(home / ".gemini/antigravity-cli/brain") in by_path
+    assert str(home / ".grok/sessions") in by_path
+    # 阈值过滤与软链排除生效
+    assert str(home / "Library/Application Support/Cursor/User/workspaceStorage") not in by_path
+    assert str(home / ".codex/archived_sessions") not in by_path
+    # 宿主进程状态与共享库标记准确
+    assert by_path[str(home / ".codex/sessions")]["host_running"] is True
+    assert by_path[str(home / ".claude/projects")]["host_running"] is False
+    assert by_path[str(home / ".codex/state_5.sqlite")]["shared_db"] is True
+    assert by_path[str(home / ".claude/projects")]["shared_db"] is False
+
+
+def test_chrome_main_starts_and_matches_running():
+    ps_out = (
+        "01:00:00 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --profile-directory=Default\n"
+        "00:05:00 /Applications/Google Chrome.app/Contents/Frameworks/Google Chrome Helper.app/Contents/MacOS/Google Chrome Helper\n"
+        "00:10:00 /usr/bin/python3 foo.py\n"
+    )
+    starts = triage.chrome_main_starts(ps_output=ps_out, now=10000.0)
+    assert starts == [6400.0]
+    assert triage.matches_running(6450.0, starts) is True
+    assert triage.matches_running(1000.0, starts) is False
+    assert triage.chrome_main_starts(ps_output="", now=10000.0) == []

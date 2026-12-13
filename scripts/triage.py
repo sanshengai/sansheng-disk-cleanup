@@ -1,18 +1,18 @@
 #!/usr/bin/env python3
 """叁笙清理 · 快速分档体检（只读，默认输出到 /tmp）。
 
-为什么有它：见 references/why-manual-beat-skill.md。全量遍历 + 全量引用检查又慢又判不出东西；
-这里照“手工高手”的做法：并行 du 先宽后深 → 已知垃圾位置直查 → 便宜信号（lsof / 最近写入 /
-git status / merge-base）分档。只读：不删、不改、不写家目录。所有命令卡由用户批准后才执行。
+并行 du 先宽后深 → 已知垃圾位置直查 → AI Agent 会话盘点 → 便宜信号（lsof / 最近写入 /
+git status / merge-base）分档。只读：不删、不改、不写家目录。所有清理操作均需用户批准后执行。
 
   python3 scripts/triage.py [--out /tmp/diskscan-C] [--quiet-hours 6] [--min-gb 0.5] [--workers 8]
                             [--prev <上次 triage.json>]
 
 分档：
-  tier1  可再生缓存/临时文件：在白名单类别里、无进程打开、静默期内无写入 → 一键批量命令（用户批准后执行）
-  tier2  工作树/构建残留：核对 locked / 未提交 / 进程 / 最近写入 / HEAD 已在远端 → `git worktree remove` 命令卡
-  tier3  会话/模型/镜像/存档/未归类大目录：给大小与最小定位，需用户判断
-  keep   在用或受保护（含原因），绝不进 tier1/2
+  tier1           可再生缓存/临时文件：在白名单类别里、无进程打开、静默期内无写入 → 建议清理
+  tier2           工作树/构建残留：核对 locked / 未提交 / 进程 / 最近写入 / HEAD 已在远端 → `git worktree remove`
+  agent_sessions  主流 AI Agent 会话与历史位置（只读盘点，按需纳入本轮清理）
+  tier3           模型/镜像/存档/未归类大目录：给大小与最小定位，需用户判断
+  keep            在用或受保护（含原因），绝不进 tier1/2
 """
 import production_handoff
 
@@ -30,17 +30,14 @@ except Exception:  # noqa: BLE001
 HOME = os.path.expanduser("~")
 TMP = os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
 STAT = "/usr/bin/stat"  # 本机 PATH 里可能是 GNU stat，BSD 参数会报错
-GB = 1024 ** 3   # 本报告全程用 GiB（1024³）；scan.py 的摘要是十进制 GB，两者不可直接相减
+GB = 1024 ** 3   # 本报告全程用 GiB（1024³），与 /bin/df 一致
 XDIR = os.path.join(os.path.dirname(TMP.rstrip("/")), "X")   # 与 $TMPDIR(T) 同级的 X 目录（Chrome 代码签名克隆）
 
-# (c) 第1档里用原生命令代替 rm -rf 的类别
-# 规则见 SKILL.md「第 1 档统一规则」：原生命令优先；其余“删除目录内容”用 /usr/bin/find -x DIR -mindepth 1 -delete（不跟随链接、不跨卷、保留目录本身），
-# 不写裸 rm -rf（硬约束）。检查命令与删除命令永远是两条独立命令。
+# 第1档里用原生命令代替通用删除的类别
+# 规则：原生命令优先；其余“删除目录内容”用 /usr/bin/find -x DIR -mindepth 1 -delete（不跟随链接、不跨卷、保留目录本身），
+# 不写裸 rm -rf。检查命令与删除命令永远是两条独立命令。
 NATIVE_CMD = {"Homebrew 缓存": "brew cleanup", "npm 缓存": "npm cache clean --force", "uv 缓存": "uv cache clean",
               "pip 缓存": "python3 -m pip cache purge"}
-# 有专用窄入口的类别（自带 plan/check/run，比通用写法更严）
-DEDICATED_CMD = {"node 编译缓存": "python3 scripts/node_compile_cache.py plan --run <run目录> --method direct",
-                 "Chrome 代码签名克隆": "python3 scripts/chrome_clones.py plan --run <run目录>"}
 
 # 第1档“对应 App 正在运行”识别：(路径正则, App 名, 进程名正则)。命中且进程在跑 → 移入“待 App 退出后”。
 APP_RULES = [
@@ -108,18 +105,18 @@ def _under_work(rel_globs):
 # 永不进可删档（tier1/2）的路径片段；另叠加 profile.json 的保护名单
 HARD_KEEP = ("cleanup-archive", "-slot", "deploy-slot", "/.git", "thread_history", "/Movies/") + tuple(LOCAL["hard_keep_extra"] or ())
 
-# ===== 防误删红线（2026-11-02 事故后加，见 references/incident-20261102-production-dirs.md）=====
+# ===== 防误删红线 =====
 PRODUCTION_GLOBS = _under_work(LOCAL["production_globs"])
 LEDGER_GLOBS = tuple(LOCAL["ledger_globs"] or ())
 REF_DOC_GLOBS = ("AGENTS.md", "README*.md", "*.json",
                  # 真正会读路径的是脚本与 Skill 指令，原来只搜文档和 json，脚本依赖反而漏查
                  "*.py", "*.sh", "*.ps1", "*.mjs", "*.js", "*.ts", "SKILL.md") + tuple(LOCAL["ref_doc_extra"] or ())
-# 引用命中分两类（根因见 references/why-manual-beat-skill.md）：只有“消费者”命中才拦截；“历史记录”只提到路径，不代表还要用。
+# 引用命中分两类：只有“消费者”命中才拦截；“历史记录”只提到路径，不代表还要用。
 # 典型污染：本 Skill 往期报告（disk-watch/*/triage.json）、快照比对清单（*comparison*.json、snapshot-resume）、
 # 前后对照（*-before.json / *-after.json）、回执与日志、records/ 下的过程记录。
 HISTORY_REF_RX = re.compile(
     r"/disk-watch/|/\.sansheng/disk-cleanup/|/sansheng-triage/|/sansheng-disk-cleanup-ro/"
-    r"|/sansheng-disk-cleanup/producers\.json$|/build/intermediates/"
+    r"|/build/intermediates/"
     r"|snapshot|comparison|[-_](before|after)\.json$|registry-(before|after)|/records/|receipt|回执|台账快照"
     r"|\.log$|\.jsonl$|/history/|audit|/runs/|/_archive/|/cleanup-archive-", re.I)
 
@@ -642,14 +639,14 @@ def apply_red_lines(items):
     return keep, prod, refd
 
 
-# tier1 白名单：可再生缓存（类别 → glob 列表 → 说明）
-# 第4列 = 卡片阈值（小时）。实际静默期 = max(--quiet-hours 默认 6, 卡片阈值)，即取较严者；规则唯一出处见 SKILL.md。
+# tier1 白名单：可再生缓存（类别 → glob 列表 → 说明 → 静默期小时）
+# 实际静默期 = max(--quiet-hours 默认 6, 类别阈值)，取较严者。
 TIER1 = [
-    ("node 编译缓存", [TMP + "/node-compile-cache"], "Node 自动重建；走 node_compile_cache.py 专用入口", 24),
+    ("node 编译缓存", [TMP + "/node-compile-cache"], "Node 自动重建", 24),
     ("pytest 临时目录", [TMP + "/pytest-of-*"], "pytest 每次运行重建", None),
-    ("视频渲染缓存", [TMP + "/hyperframes-extract-cache*"], "抽帧缓存，渲染时重建（agent-junk-locations 卡：24 小时）", 24),
+    ("视频渲染缓存", [TMP + "/hyperframes-extract-cache*"], "抽帧缓存，渲染时重建", 24),
     ("视频渲染缓存", [TMP + "/c7-input*"], "渲染输入缓存，渲染时重建", None),
-    ("Chrome 代码签名克隆", [XDIR + "/com.google.Chrome.code_sign_clone"], "Chrome 更新后的启动克隆；仅 Chrome 未运行时可清（browsers 卡）", None),
+    ("Chrome 代码签名克隆", [XDIR + "/com.google.Chrome.code_sign_clone"], "Chrome 更新后的启动克隆；仅未对应运行中进程且满 1 小时的残留可清", None),
     ("Homebrew 缓存", [HOME + "/Library/Caches/Homebrew"], "旧版本下载包；用原生命令", None),
     ("npx 缓存", [HOME + "/.npm/_npx"], "npx 临时安装，下次运行重装", None),
     ("npm 缓存", [HOME + "/.npm/_cacache"], "npm 重新下载；用原生命令清理", None),
@@ -658,11 +655,10 @@ TIER1 = [
     ("Codex 运行时安装残留", [HOME + "/.cache/codex-runtimes/codex-runtime-install-*"], "已有 codex-primary-runtime 时为安装中间目录", None),
     ("Gradle 缓存", [HOME + "/.gradle/caches"], "构建时重新下载", None),
     ("bun 缓存", [HOME + "/.bun/install/cache"], "重新下载", None),
-    ("应用缓存 Library/Caches", [HOME + "/Library/Caches/*"], "应用缓存，关闭应用后可再生；com.apple.* 不列（macos-system 卡：24 小时）", 24),
-    # 第三轮：本 Skill 自己的运行目录也会攒到几个 GB（11-03 实测 runs 2.3G + investigations 1G）
+    ("应用缓存 Library/Caches", [HOME + "/Library/Caches/*"], "应用缓存，关闭应用后可再生；com.apple.* 不列", 24),
     ("清理 Skill 旧运行目录", [HOME + "/.sansheng/disk-cleanup/runs/*", HOME + "/.sansheng/disk-cleanup/investigations/*",
                          "/tmp/sansheng-disk-cleanup-ro/runs/*", "/tmp/sansheng-triage/*"],
-     "本 Skill 历次扫描/调查的运行目录；空间历史另存 history/，设置在 profile.json，都不在这里", 168),
+     "本 Skill 历次扫描/调查的旧运行目录；保护配置在 profile.json，本机配置在 triage-local.json，清理日志在 cleanup-log.md", 168),
 ]
 # 本机经验回流：清理中新认出的位置写进本机配置，下次体检直接认识（不进公开仓）
 for _e in LOCAL.get("extra_tier1") or []:
@@ -672,12 +668,41 @@ for _e in LOCAL.get("extra_tier1") or []:
 CHROME_CLONE_ROOT = XDIR + "/com.google.Chrome.code_sign_clone"
 
 
+def _etime_seconds(s):
+    """ps etime：[[dd-]hh:]mm:ss → 秒（与语言环境无关）。"""
+    days, _, rest = s.strip().rpartition("-")
+    parts = [int(x) for x in rest.split(":")]
+    while len(parts) < 3:
+        parts.insert(0, 0)
+    return (int(days) if days else 0) * 86400 + parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def chrome_main_starts(ps_output=None, now=None):
+    """运行中的 Chrome 主进程（非 Helper）启动时刻列表。每个主进程启动时会建一份 code_sign_clone。"""
+    if ps_output is None:
+        rc, out, _ = run(["ps", "-axo", "etime=,command="], timeout=20)
+        if rc != 0:
+            return None
+        ps_output = out
+    now = time.time() if now is None else now
+    out = []
+    for ln in ps_output.splitlines():
+        et, _, cmd = ln.strip().partition(" ")
+        if "/Contents/MacOS/Google Chrome" in cmd and "Helper" not in cmd.split(" --")[0]:
+            try:
+                out.append(now - _etime_seconds(et))
+            except ValueError:
+                continue
+    return out
+
+
+def matches_running(birthtime, starts, slack=180):
+    """克隆创建时刻与某个运行中 Chrome 主进程的启动时刻相差不到 slack 秒 → 视为该进程的在用克隆。"""
+    return any(abs(birthtime - s) <= slack for s in starts)
+
+
 def chrome_starts():
-    try:
-        import chrome_clones
-        return chrome_clones.chrome_main_starts()
-    except Exception:  # noqa: BLE001
-        return None
+    return chrome_main_starts()
 
 
 def clone_birthtime(p):
@@ -694,8 +719,7 @@ def held_summary(held):
 
 
 def split_children(ctx, it, hrs, min_bytes, starts=None):
-    """第三轮根因 1：整目录因“有 1 个打开文件 / 有写入”被整体判在用，同目录下大量真正闲置的子项一起被保留
-    （Chrome 克隆 5 份只开 1 份，7.1G 全保留）。整目录不过时拆到子项逐个判，子项各自过 打开/写入/保护。"""
+    """整目录因“有 1 个打开文件 / 有写入”被整体判在用时，拆到子项逐个判，闲置子项照常放行。"""
     p = it["path"]
     try:
         kids = [os.path.join(p, n) for n in sorted(os.listdir(p))]
@@ -714,8 +738,7 @@ def split_children(ctx, it, hrs, min_bytes, starts=None):
             birth = clone_birthtime(k)
             if starts is None or birth is None:
                 row["reason"] = "读不到 Chrome 进程或克隆创建时间，保守保留"; held.append(row); continue
-            import chrome_clones
-            if chrome_clones.matches_running(birth, starts):
+            if matches_running(birth, starts):
                 row["reason"] = "对应运行中的 Chrome 进程（启动时刻与克隆创建时刻相差 ≤3 分钟）"; held.append(row); continue
             if time.time() - birth < 3600:
                 row["reason"] = "创建不足 1 小时"; held.append(row); continue
@@ -735,14 +758,14 @@ def split_children(ctx, it, hrs, min_bytes, starts=None):
         row["last_write"] = ctx.last_write(k)
         chk, cmd = tier1_commands(it["category"], k)
         row["check_command"] = chk.replace("%MIN%", str(int(hrs * 60)))
-        row["command"] = cmd if it["category"] in DEDICATED_CMD else "/usr/bin/find -x %s -delete" % shlex.quote(k)
+        row["command"] = "/usr/bin/find -x %s -delete" % shlex.quote(k)
         ok.append(row)
     return ok, held
 SKIP_IN_GENERIC_CACHES = ("pip", "Homebrew")   # 已有专门类别
 
 
 def effective_hours(default_hours, card_hours):
-    """第1档统一规则：默认静默期与卡片阈值取较严（更长）者。"""
+    """第1档统一规则：默认静默期与类别阈值取较严（更长）者。"""
     return max(float(default_hours), float(card_hours or 0))
 
 
@@ -752,8 +775,6 @@ def tier1_commands(cat, path):
     check = "/usr/bin/find -x %s -type f -mmin -%%MIN%% ! -name .DS_Store -print -quit   # 无输出 = 静默期无写入" % q
     if cat in NATIVE_CMD:
         return check, NATIVE_CMD[cat]
-    if cat in DEDICATED_CMD:
-        return check, DEDICATED_CMD[cat]
     return check, "/usr/bin/find -x %s -mindepth 1 -delete" % q
 
 
@@ -1513,24 +1534,133 @@ def worktrees(ctx):
 
 
 TIER3_GLOBS = [
-    ("Codex 会话", HOME + "/.codex/sessions/*/*", "按月；交互会话逐个问，正在写的不动（codex 卡）"),
-    ("Codex 生图", HOME + "/.codex/generated_images", "先查成品库是否有副本"),
-    ("Codex 归档会话", HOME + "/.codex/archived_sessions", "已归档会话"),
-    ("Antigravity 会话", HOME + "/.gemini/antigravity-cli/*", "conversations / brain 问用户"),
-    ("Grok 会话", HOME + "/.grok/sessions/*", "工作目录已删的优先"),
+    ("Codex 会话", HOME + "/.codex/sessions/*/*", "按月；未在跑的旧会话按需纳入本轮清理，正在写的不动"),
+    ("Codex 生图", HOME + "/.codex/generated_images", "先查成品库或盘外备份是否有副本"),
+    ("Codex 归档会话", HOME + "/.codex/archived_sessions", "已归档旧会话"),
+    ("Antigravity 会话", HOME + "/.gemini/antigravity-cli/*", "conversations / brain 按需纳入本轮清理，先核查未归档素材"),
+    ("Grok 会话", HOME + "/.grok/sessions/*", "工作目录已删的优先，可用 grok sessions delete"),
     ("HF 模型", HOME + "/.cache/huggingface/hub/models--*", "逐模型查引用；删后重下"),
     ("Ollama 模型", HOME + "/.ollama/models", "按模型问"),
-    ("Android 镜像", HOME + "/Library/Android/sdk/system-images/*", "probe android"),
+    ("Android 镜像", HOME + "/Library/Android/sdk/system-images/*", "确认无 AVD 引用后用 sdkmanager --uninstall 卸载"),
     ("Docker 数据", HOME + "/Library/Containers/com.docker.docker/Data", "docker system df"),
-    ("构建暂存", HOME + "/.sansheng/build-tmp/*", "问部署/构建 Agent；releases 只保留最近一次"),
     *[("清理存档（同盘）", g, "同盘存档抵消回收：建议搬到外接盘后再删本机副本") for g in _under_work(LOCAL["same_disk_archive_globs"])],
     ("Codex 桌面任务目录", HOME + "/Documents/Codex/*", "产物是否已搬进项目"),
     ("下载目录", HOME + "/Downloads", "旧安装包/大文件"),
-    ("清理 Skill 自身工作区", HOME + "/.sansheng/disk-cleanup", "本 Skill 的设置/运行目录/隔离区(quarantine)/开发证据与候选包；profile.json、history/ 必留，runs 旧目录、候选 zip、quarantine 需用户判断"),
+    ("清理 Skill 自身工作区", HOME + "/.sansheng/disk-cleanup", "本 Skill 的保护配置、清理日志与旧运行目录；profile.json、triage-local.json、cleanup-log.md 必留"),
     *[(_e["category"], os.path.expanduser(_e["glob"]), _e.get("note") or "本机配置登记") for _e in LOCAL.get("extra_tier3") or []
       if _e.get("category") and _e.get("glob")],
     ("仓库对象库（只算 pack）", HOME + "/*/.git/objects/pack", "只算 .git/objects/pack，不是整个 .git；看 `git count-objects -vH`；新 pack 可能是 repack 残留，由用户决定 `git gc`，Skill 不执行"),
 ]
+
+
+AGENT_SESSION_SPECS = [
+    ("Claude Code", ".claude/projects", "sessions", r"(^|/)claude$|(^|/)Claude( Helper.*)?$", False,
+     "按项目清理旧会话 .jsonl 与子任务；memory/ 与 ~/.claude.json 硬保护，切勿执行 claude purge"),
+    ("Codex", ".codex/sessions", "sessions", r"(^|/)codex$|(^|/)Codex$", False,
+     "按月/日存放；未在跑的旧会话可用 codex delete <uuid> 或核查后经 quick_act.py 清理"),
+    ("Codex", ".codex/archived_sessions", "sessions", r"(^|/)codex$|(^|/)Codex$", False,
+     "已归档旧会话，确认无需回溯后可清"),
+    ("Codex", ".codex/generated_images", "assets", r"(^|/)codex$|(^|/)Codex$", False,
+     "生成图；先核对是否已归档到项目成品或盘外备份"),
+    ("Codex", ".codex/state*.sqlite*", "shared_db", r"(^|/)codex$|(^|/)Codex$", True,
+     "共享状态库，protect.py 硬保护严禁直删；如需瘦身请先原生删除旧会话"),
+    ("Codex", ".codex/thread_history*.sqlite*", "shared_db", r"(^|/)codex$|(^|/)Codex$", True,
+     "共享历史库，protect.py 硬保护严禁直删；如需瘦身请先原生删除旧会话"),
+    ("Antigravity", ".gemini/antigravity-cli/brain", "sessions", r"(^|/)agy$|antigravity", False,
+     "每个子目录为一次对话工作脑；避开当前会话，先核查未归档的用户素材"),
+    ("Antigravity", ".gemini/antigravity-cli/conversations", "sessions", r"(^|/)agy$|antigravity", False,
+     "对话索引与记录；应用运行中不动，勿在写库时直删"),
+    ("Grok", ".grok/sessions", "sessions", r"(^|/)grok$", False,
+     "按工作目录分组；可用 grok sessions delete <id> 或清理已删项目对应旧目录"),
+    ("Cursor", "Library/Application Support/Cursor/User/workspaceStorage", "sessions", r"(^|/)Cursor( Helper.*)?$", False,
+     "工作区状态与聊天索引；退出 Cursor 后可清理已删项目的旧工作区"),
+    ("Cursor", "Library/Application Support/Cursor/User/globalStorage", "shared_db", r"(^|/)Cursor( Helper.*)?$", True,
+     "含全局共享库 state.vscdb，勿整目录直删"),
+]
+
+
+def _shallow_mtime_and_count(path):
+    """快速统计直接子项数与浅层（最多两层）最新 mtime，避免对百万文件目录全树递归。"""
+    if not os.path.lexists(path):
+        return 0, None
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return 0, None
+    if not os.path.isdir(path) or os.path.islink(path):
+        return 1, st.st_mtime
+    newest = st.st_mtime
+    count = 0
+    try:
+        with os.scandir(path) as it:
+            for e in it:
+                count += 1
+                try:
+                    es = e.stat(follow_symlinks=False)
+                    if es.st_mtime > newest:
+                        newest = es.st_mtime
+                    if e.is_dir(follow_symlinks=False) and count <= 500:
+                        with os.scandir(e.path) as sub:
+                            for se in sub:
+                                try:
+                                    ss = se.stat(follow_symlinks=False)
+                                    if ss.st_mtime > newest:
+                                        newest = ss.st_mtime
+                                except OSError:
+                                    continue
+                except OSError:
+                    continue
+    except OSError:
+        pass
+    return count, newest
+
+
+def agent_sessions(home=None, procs=None, min_mb=50, size_fn=None):
+    """只读盘点主流 AI Agent 会话与历史目录，让常规整体扫描自然涵盖会话清理。"""
+    home = os.path.expanduser(home or HOME)
+    procs = running_apps() if procs is None else list(procs)
+    min_bytes = max(0, float(min_mb)) * 1024 * 1024
+    db_min_bytes = min(min_bytes, 10 * 1024 * 1024)
+    out = []
+    seen = set()
+    for tool, rel_glob, kind, proc_rx, shared_db, note in AGENT_SESSION_SPECS:
+        pat = os.path.join(home, rel_glob)
+        matches = sorted(glob.glob(pat)) if any(ch in rel_glob for ch in "*?[") else ([pat] if os.path.lexists(pat) else [])
+        rx = re.compile(proc_rx, re.I)
+        host_running = any(rx.search(c) for c in procs)
+        for p in matches:
+            if p in seen or os.path.islink(p):
+                continue
+            seen.add(p)
+            if os.path.isdir(p):
+                if size_fn is not None:
+                    b = size_fn(p)
+                else:
+                    rc, sout, _ = run(["du", "-sk", p], timeout=60)
+                    b = int(sout.split()[0]) * 1024 if rc == 0 and sout.split() else 0
+            else:
+                try:
+                    b = os.lstat(p).st_blocks * 512 or os.lstat(p).st_size
+                except OSError:
+                    b = 0
+            b = b or 0
+            threshold = db_min_bytes if shared_db else min_bytes
+            if b < threshold:
+                continue
+            items, newest = _shallow_mtime_and_count(p)
+            out.append({
+                "tool": tool,
+                "path": p,
+                "kind": kind,
+                "bytes": b,
+                "items": items,
+                "newest_mtime": newest,
+                "newest_time": datetime.fromtimestamp(newest).isoformat(timespec="minutes") if newest else None,
+                "host_running": host_running,
+                "shared_db": shared_db,
+                "note": note,
+            })
+    return sorted(out, key=lambda r: -(r["bytes"] or 0))
 
 
 def active_android_system_images(home=None):
@@ -1583,10 +1713,11 @@ def tier3(ctx, claimed):
     if os.path.isdir("/opt/homebrew"):
         out.append({"category": "程序本体（非缓存）", "path": "/opt/homebrew", "bytes": ctx.size("/opt/homebrew"),
                     "note": "Homebrew 安装的程序本体，只读参考；缩小用 `brew autoremove` / 卸载不用的包", "keep_hint": "程序本体，只列参考"})
-    # 特殊文件：thread_history sqlite、仓库 .git
-    for f in glob.glob(HOME + "/.codex/thread_history*.sqlite"):
-        out.append({"category": "Codex 历史库", "path": f, "bytes": os.path.getsize(f),
-                    "note": "文件本身不手删；要缩小只能先决定删哪些 Codex 会话（`codex delete`），之后由原生回收", "keep_hint": None})
+    # 特殊文件：Codex 共享数据库
+    for pat in (HOME + "/.codex/state*.sqlite", HOME + "/.codex/thread_history*.sqlite"):
+        for f in sorted(glob.glob(pat)):
+            out.append({"category": "Codex 共享库", "path": f, "bytes": os.path.getsize(f),
+                        "note": "文件本身硬保护严禁手删；要缩小只能先决定删哪些 Codex 会话（`codex delete`），之后由原生回收", "keep_hint": "共享数据库，严禁直删"})
     if os.path.isdir(HOME + "/.sansheng/disk-cleanup"):
         for x in out:
             if x["path"] == HOME + "/.sansheng/disk-cleanup":
@@ -1961,6 +2092,7 @@ def main():
     with ThreadPoolExecutor(min(4, ctx.args.workers)) as ex:
         keep_all = list(ex.map(enrich, keep_all))
     flows = [x for x in keep_all + t2 + t3 + un if flow_artifact(x["path"])]
+    t = time.monotonic(); ag_sessions = agent_sessions(HOME, running_apps(), size_fn=ctx.size); ctx.mark("agent_sessions", t)
     t = time.monotonic(); arch = archive_check(deep=args.archive_deep); ctx.mark("archives", t)
     t = time.monotonic(); dups = None if args.no_dups else dup_scan(ctx); ctx.mark("dups", t)
     # 第三轮根因 8：扫描期间出现又消失的临时目录（如 App 内容更新快照 7.2G）不能当“新增大目录”或“未归类”
@@ -1991,7 +2123,7 @@ def main():
            "df_end": df_end, "rendering": ctx.rendering, "rendering_unchecked": list(RENDERING_UNCHECKED), "archives": arch, "backup_failures": _BACKUP.get("fails"),
            "cleanup_log": CLEANUP_LOG if CLEANUP_LOG and os.path.isfile(CLEANUP_LOG) else None,
            "quarantine_summary": qsum, "cold_ledger_summary": csum,
-           "production_handoffs": handoffs, "tier1": t1, "tier1_wait_app": t1_wait, "tier2": t2, "tier2_prune": prune, "tier3": t3, "tier3_protected_ref": t3_ref, "protected_production": protected_production, "referenced_ask": referenced_ask,
+           "production_handoffs": handoffs, "agent_sessions": ag_sessions, "tier1": t1, "tier1_wait_app": t1_wait, "tier2": t2, "tier2_prune": prune, "tier3": t3, "tier3_protected_ref": t3_ref, "protected_production": protected_production, "referenced_ask": referenced_ask,
            "keep": keep_all, "flow_artifacts": [x["path"] for x in flows], "growth": gr, "unclassified": un,
            "video_products": vp, "worktree_breakdown": wb, "duplicates": dups, "vanished_during_scan": sorted(set(vanished)),
            "new_dirs": nd, "coverage": {"denied_count": len(ctx.denied), "denied_samples": ctx.denied[:15], "denied_top": dtop,
@@ -2008,10 +2140,9 @@ def main():
         os.replace(tmp, lk)
         print("latest 链接 → %s" % os.readlink(lk))
     s = lambda xs: sum((x.get("bytes") or 0) for x in xs)
-    print("耗时 %ss；第1档 %s（%d 项，另 %d 项待 App 退出）；第2档 %s（%d 项）；第3档 %s；保留 %d 项" % (
-        elapsed, human(s(t1)), len(t1), len(t1_wait), human(s(t2)), len(t2), human(s(t3)), len(keep_all)))
-    print("下一步（SKILL.md 要求每次扫描后运行 probe projects；它依赖 scan.py 的 facts.json 并写 <run>/projects.json，triage 没有 facts，故不代跑）：")
-    print("  python3 scripts/scan.py scan --read-only && python3 scripts/scan.py probe projects --run <上一步打印的 run 目录>")
+    print("耗时 %ss；第1档 %s（%d 项，另 %d 项待 App 退出）；第2档 %s（%d 项）；AI 会话 %s（%d 项）；第3档 %s；保留 %d 项" % (
+        elapsed, human(s(t1)), len(t1), len(t1_wait), human(s(t2)), len(t2), human(s(ag_sessions)), len(ag_sessions), human(s(t3)), len(keep_all)))
+    print("下一步：阅读报告并按需深查后，向用户汇报方案；获本轮确认后经 scripts/quick_act.py plan → run 安全执行。")
 
 
 def _lw(x):
@@ -2100,8 +2231,17 @@ def render(res, args):
         L += ["| `%s` | %s | %s（%d 个文件） | %s | `%s` | `%s` | %s；备份：%s |" % (
             display(x["path"]), human(x["bytes"]), human(x["untracked_bytes"]), x["untracked_files"], _lw(x),
             x["check_command"].replace("|", "\\|"), x["command"], x["keep_hint"] or "—", x["backup"]) for x in st]
-    L += ["", "## 第 3 档 需用户判断 · 合计 %s" % human(s(t3)), "", "| 类别 | 路径 | 大小 | 说明 |", "|---|---|---|---|"]
-    L = L[:-2] + ["| 类别 | 路径 | 大小 | 说明 | 备份 |", "|---|---|---|---|---|"] if L[-1] == "|---|---|---|---|" else L
+    ag = res.get("agent_sessions") or []
+    if ag:
+        L += ["", "## AI Agent 会话与历史（只读盘点，按需纳入本轮清理）· 合计 %s" % human(s(ag)), "",
+              "与其余空间占用一并在对话里决定去留；细则见 `references/agent-sessions.md`。标注「共享库」的文件受硬保护严禁直删。", "",
+              "| 工具 | 路径 | 大小 | 条目数 | 最近写入 | 宿主状态 | 说明 |", "|---|---|---|---|---|---|---|"]
+        for x in ag:
+            flag = "共享库（禁直删）" if x.get("shared_db") else ("运行中" if x.get("host_running") else "未运行")
+            L.append("| %s | `%s` | %s | %d | %s | %s | %s |" % (
+                x["tool"], display(x["path"]), human(x["bytes"]), x.get("items") or 0,
+                (x.get("newest_time") or "—").replace("T", " "), flag, x["note"]))
+    L += ["", "## 第 3 档 需用户判断 · 合计 %s" % human(s(t3)), "", "| 类别 | 路径 | 大小 | 说明 | 备份 |", "|---|---|---|---|---|"]
     L += ["| %s | `%s` | %s | %s%s | %s |" % (x["category"], display(x["path"]), human(x["bytes"]), x["note"],
           "；仅历史记录提到 %d 处（不算依赖）" % x["history_refs"] if x.get("history_refs") else "", x.get("backup", "?")) for x in sorted(t3, key=lambda x: -(x["bytes"] or 0))]
     if t3r:
@@ -2176,8 +2316,7 @@ def render(res, args):
     L += ["", "## 覆盖缺口", "", "- 无权限 %d 处（这些不是 0）。**给终端“完全磁盘访问”（系统设置 › 隐私与安全性）后重扫**。按目录归类 Top 10：" % cov["denied_count"]]
     L += ["  - `%s` × %d" % (display(k) if k.startswith("/") else k, n) for k, n in cov.get("denied_top") or []] or ["  - 无"]
     L += ["- du 超时：%s；lsof：%s" % (", ".join(map(display, cov["du_timeouts"])) or "无", "正常" if cov["lsof_ok"] else "不可用")]
-    L += ["", "## 下一步", "", "- SKILL.md 要求每次扫描后运行 `probe projects`；它依赖 scan.py 的 facts.json 并写 `<run>/projects.json`（不加 --run 会写进家目录最近一次 run），triage 不产生 facts，所以只提示不代跑；用 `--read-only` 扫描时 run 落在 /tmp：",
-          "  `python3 scripts/scan.py scan --read-only` 后 `python3 scripts/scan.py probe projects --run <run目录>`"]
+    L += ["", "## 下一步", "", "- 按需下钻未归类大目录与 AI Agent 会话后，在对话里给出方案；获本轮确认后经 `scripts/quick_act.py plan` → `run` 安全执行。"]
     for handoff in res.get("production_handoffs", []):
         L += ["", "## 生产交付清单", "", "`%s`" % display(handoff["manifest"]), ""]
         for row in handoff["entries"]:

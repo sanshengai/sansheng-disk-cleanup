@@ -2,6 +2,20 @@
 
 ## [未发布]
 
+**⚠ 破坏性变更**
+
+- **全面精简架构，移除离线 HTML 看板、长问卷与重型旧管线**：移除 `scan.py`、`plan.py`、`act.py`、`setup_q.py`、`report.py`、`memory.py`、`prefs.py`、`peek.py`、`feedback.py`、HTML 模板与截图、二维码库、固定知识卡目录以及单用途检查点脚本；统一收敛为「只读分档体检 `triage.py` + 自由深查对话拍板 + 统一安全执行器 `quick_act.py` + 配套工具（`clone_dedupe.py` / `cold_store.py` / `disk_watch.py` / `production_handoff.py`）」，减少对大模型推理的机械束缚，同时保留全部防误删安全底线。
+- **取消独立的重型 AI 会话专项清理流水线**：移除 `codex_state.py`、`codex_batch.py`、`session_materials.py`；改为由 `triage.py` 在常规整体体检中直接盘点主流 AI Agent（Claude Code / Codex / Antigravity / Grok / Cursor）的会话目录、生成图与共享数据库，并由 `protect.py` 硬保护 `~/.claude/projects/*/memory`、`~/.codex/state*.sqlite*` 与当前会话 ID（新增支持 `CODEX_THREAD_ID`），让会话记录作为整体清理的一部分自然纳入对话决策与 `quick_act.py` 执行。
+- **迁移说明**：本机已有的 `~/.sansheng/disk-cleanup/triage-local.json`、`profile.json` 中的 `protect`（及旧版标为 `protected` 的项目路径）与 `cleanup-log.md` 均继续兼容；外部调用 `quick_act.py` 与 `cold_store.py` 的契约保持不变。
+
+**改进与修复**
+
+- **静默期改按真实内容修改时间（`mtime`）判定**：`quick_act.py` 在 `plan` 与 `run` 时不再因 APFS 克隆去重、权限或扩展属性刷新了 `ctime` 而误拦已停摆多小时的旧目录；inode 身份与流式文件完整性校验照常严格执行。
+- **区分真实 Git 仓库与 `pytest` 临时单测夹具**：`quick_act.py` 自动豁免 `pytest-of-*/pytest-N/` 与 `.pytest-tmp/` 内的单测假 `.git`，真实仓库与嵌套工作树仍严格拦截。
+- **O(1) 内存流式文件完整性校验**：`quick_act.py` 改用顺序无关的流式 `file_digest`（覆盖路径、大小与 `mtime_ns`），且仅对多硬链接 inode 去重、仅在 `kind=backed_up` 收集全路径列表，消除百万级文件目录盘点时的内存暴涨。
+- **内联 Chrome 启动克隆匹配**：`triage.py` 与 `quick_act.py` 直接按运行中 Chrome 主进程启动时间精确识别孤立克隆，不再依赖独立窄脚本。
+- **重写渐进式文档**：精简 `SKILL.md` 为四条硬红线与三步节奏，按需拆分 `references/investigation.md`、`references/agent-sessions.md`、`references/execution.md` 与 `references/production-handoff.md`。
+
 ## [0.15.3] -- 2026-12-13
 
 - 修复 `quick_act.py` 与 `triage.py` 在含海量忽略构建产物或重复仓库影子副本的工作区里执行引用检查时超时拒绝的问题：仅在 Git 忽略目录内跳过通用构建输出目录与经直属子项核验的多目录影子副本，合并工作区代码与文档引用扫描，过滤 `candidate`/`snapshot` 等常见通用阶段目录裸词误中，并降低大目录盘点内存占用；已跟踪目录、嵌套忽略脚本、旁路编排脚本与登记台账仍完整检查。

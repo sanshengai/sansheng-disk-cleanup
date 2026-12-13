@@ -1,13 +1,13 @@
 {
   "name": "sansheng-disk-cleanup-marketplace",
-  "description": "macOS disk analysis and user-selected cleanup.",
+  "description": "macOS disk triage and safe user-confirmed cleanup for heavy AI users.",
   "owner": {
     "name": "叁笙 (sansheng)"
   },
   "plugins": [
     {
       "name": "sansheng-disk-cleanup",
-      "description": "Disk cleanup for heavy AI users on macOS: evidence-based judgment of agent sessions, generated images, worktree intermediates and caches, with a branded selection dashboard.",
+      "description": "macOS disk cleanup for heavy AI users: fast read-only triage (including AI agent sessions, caches, worktrees and large directories), free-form investigation, and sealed safe execution with verified space accounting.",
       "version": "0.15.3",
       "source": "./",
       "author": {

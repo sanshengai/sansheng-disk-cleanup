@@ -661,3 +661,122 @@ def test_quick_act_prunes_shadow_copies_but_blocks_real_ignored_consumers(world,
     # 空输入检查
     assert qa.multi_search([], []) == {}
     assert qa.multi_search(["a/b"], []) == {}
+
+
+def test_quiet_hours_uses_mtime_not_ctime(world, monkeypatch):
+    """APFS 克隆去重或 chmod 会刷新 ctime，但真实内容 mtime 已满静默期时不应误拦；fresh mtime 仍必须拦截。"""
+    old_dir = world["work"] / "stage" / "idle-chmod-dir"
+    f_old = mk(str(old_dir / "payload.bin"), "old content")
+    now_real = os.lstat(f_old).st_ctime  # 真实内核时钟（不受 world fixture 拨表影响）
+    monkeypatch.setattr(qa.time, "time", lambda: now_real)
+    old_ts = now_real - 10 * 3600
+    os.utime(f_old, (old_ts, old_ts))
+    os.chmod(f_old, 0o644)  # 刷新 ctime 为当下，但 mtime 仍是 10 小时前
+    st = os.lstat(f_old)
+    assert st.st_ctime >= now_real - 60 and st.st_mtime < now_real - 9 * 3600
+
+    p_ok = plan(world, [item(old_dir, kind="process", quiet_hours=6)])
+    assert p_ok["results"][0]["status"] == "ok", p_ok
+    run(world, p_ok["seal"])
+    assert not old_dir.exists()
+
+    # 反例：mtime 仅 10 分钟前，必须被静默期拦截
+    fresh_dir = world["work"] / "stage" / "fresh-write-dir"
+    f_new = mk(str(fresh_dir / "recent.bin"), "just written")
+    new_ts = now_real - 600
+    os.utime(f_new, (new_ts, new_ts))
+    p_skip = plan(world, [item(fresh_dir, kind="process", quiet_hours=6)])
+    assert p_skip["results"][0]["status"] == "nothing", p_skip
+    assert any("小时内有写入" in (t.get("skip") or "") for t in p_skip["results"][0]["targets"])
+
+
+def test_pytest_fixture_git_ignored_but_real_git_still_blocked(world):
+    """pytest 临时夹具内的假 .git 放行；真实嵌套 .git 与不完整 pytest-of-* 路径仍严格拦截；空目录平滑通过。"""
+    # 正例 1：pytest-of-<user>/pytest-<n>/.../.git 与 .pytest-tmp/.../.git 不触发 has_git
+    d_fix = world["work"] / "stage" / "run-with-pytest-tmp"
+    mk(str(d_fix / "tmp" / "pytest-of-alice" / "pytest-0" / "test_repo0" / "repo" / ".git" / "HEAD"), "ref: refs/heads/main\n")
+    mk(str(d_fix / ".pytest-tmp" / "test_case" / ".git" / "HEAD"), "ref: refs/heads/main\n")
+    mk(str(d_fix / "out.txt"), "done")
+    m_fix = qa.measure(str(d_fix))
+    assert m_fix["has_git"] is False
+    p_ok = plan(world, [item(d_fix, kind="process")])
+    assert p_ok["results"][0]["status"] == "ok", p_ok
+
+    # 反例 1：真实嵌套 Git 仓库仍严格拦截
+    d_real = world["work"] / "stage" / "run-with-real-repo"
+    mk(str(d_real / "nested-repo" / ".git" / "HEAD"), "ref: refs/heads/main\n")
+    assert qa.measure(str(d_real))["has_git"] is True
+    p_blk = plan(world, [item(d_real, kind="process")])
+    assert p_blk["results"][0]["status"] == "nothing"
+    assert any("含 .git" in (t.get("skip") or "") for t in p_blk["results"][0]["targets"])
+
+    # 反例 2：缺少 pytest-<num> 段的伪装路径仍按真实 .git 拦截
+    d_fake = world["work"] / "stage" / "run-with-bare-pytest-of"
+    mk(str(d_fake / "pytest-of-alice" / ".git" / "HEAD"), "ref: refs/heads/main\n")
+    assert qa.measure(str(d_fake))["has_git"] is True
+
+    # 空目录边界
+    d_empty = world["work"] / "stage" / "empty-dir"
+    d_empty.mkdir(parents=True)
+    m_empty = qa.measure(str(d_empty))
+    assert m_empty["has_git"] is False and m_empty["file_list"] == [] and len(m_empty["file_digest"]) == 16
+
+
+def test_streaming_file_digest_memory_and_tamper_detection(world):
+    """默认不收集 file_list，仅 backed_up 收集；封存后新增、删除或改写内容均改变 file_digest 并拒删。"""
+    d = world["work"] / "stage" / "digest-check"
+    f1 = mk(str(d / "a.txt"), "alpha")
+    f2 = mk(str(d / "b.txt"), "beta")
+
+    m_stream = qa.measure(str(d), collect_files=False)
+    m_collect = qa.measure(str(d), collect_files=True)
+    assert m_stream["file_list"] == []
+    assert sorted(m_collect["file_list"]) == sorted([f1, f2])
+    assert m_stream["file_digest"] == m_collect["file_digest"]
+
+    # 封存后改写内容（大小变化） -> run 复核拒绝
+    p = plan(world, [item(d, kind="process")])
+    assert p["results"][0]["status"] == "ok"
+    with open(f1, "w", encoding="utf-8") as fh:
+        fh.write("alpha-modified-longer")
+    os.utime(f1, (1000, 1000))  # 即使 mtime 很旧，file_digest 仍捕获内容与 mtime_ns 变化
+    run(world, p["seal"])
+    assert d.exists()  # 未被隔离/删除
+    receipts = qa.read_receipts(os.path.join(world["run"], "quick-receipt.jsonl"))
+    assert any("文件清单已变化" in " ".join(r.get("why") or []) for r in receipts if r.get("status") == "refused")
+
+
+def test_chrome_clone_inline_guard_and_codex_sqlite_protection(world, monkeypatch):
+    """孤立 Chrome 克隆可直接经 quick_act.py 清理；在用克隆与克隆根被拒；Codex 共享 SQLite 受硬保护拒绝。"""
+    home = world["tmp"]
+    croot = home / "X" / "com.google.Chrome.code_sign_clone"
+    orphan = croot / "code_sign_clone.AAA111"
+    active = croot / "code_sign_clone.BBB222"
+    mk(str(orphan / "f"), "orphan")
+    mk(str(active / "f"), "active")
+    monkeypatch.setattr(triage, "CHROME_CLONE_ROOT", str(croot))
+    monkeypatch.setattr(triage, "TIER1", list(triage.TIER1) + [("Chrome 代码签名克隆", [str(croot)], "clone", None)])
+    monkeypatch.setattr(triage, "running_apps", lambda: ["/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"])
+    now = qa.time.time()
+    monkeypatch.setattr(triage, "chrome_starts", lambda: [now - 60])
+    births = {str(orphan): now - 7200, str(active): now - 55}
+    monkeypatch.setattr(triage, "clone_birthtime", lambda p: births.get(p))
+
+    p_ok = plan(world, [item(orphan, kind="regenerable")])
+    assert p_ok["results"][0]["status"] == "ok", p_ok
+
+    p_act = plan(world, [item(active, kind="regenerable")])
+    assert p_act["results"][0]["status"] == "refused"
+    assert any("运行中的 Chrome" in x for x in p_act["results"][0]["refusals"])
+
+    p_root = plan(world, [item(croot, kind="regenerable")])
+    assert p_root["results"][0]["status"] == "refused"
+
+    # Codex 共享数据库受 protect.py 硬保护
+    monkeypatch.setattr(protect, "HOME", str(home))
+    monkeypatch.setattr(qa, "HOME", str(home))
+    db = home / ".codex" / "state_5.sqlite"
+    mk(str(db), "sqlite")
+    p_db = plan(world, [item(db, kind="process")], text=f"请清理 {db}")
+    assert p_db["results"][0]["status"] == "refused"
+    assert any("保护名单" in x for x in p_db["results"][0]["refusals"])

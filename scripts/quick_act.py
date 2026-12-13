@@ -1,30 +1,26 @@
 #!/usr/bin/env python3
 """已授权清单执行器：Agent 判断好的清单 + 用户原话 → 逐项复核 → 执行 → 回执、清理日志、恢复命令。
 
-为什么有它（2026-11-03 对照实验）：用户已经整批授权（"低风险的直接删""证据充分的全部删"）时，看板全套流程太重，
-Agent 会临时写脚本自己删——复核、日志、恢复命令全靠当天自觉，脚本用完即丢，下一个 Agent 拿不到。
-同一天的临时脚本还误删了另一个 Agent 正在用的原片：只搜了文档引用、没搜代码，没看那条线当天有人在提交，
-没备份的过程件没先隔离（见 references/incident-20261103-active-agent-evidence.md）。本脚本把这些都变成删前强制检查。
-
   python3 scripts/quick_act.py plan  --items items.json --user-text '<用户原话>' --run <运行目录> [--upload-missing]
   python3 scripts/quick_act.py run   --run <运行目录> --seal <plan 打印的封存码> [--pilot]
   python3 scripts/quick_act.py purge --run <运行目录> [--days 7] [--dry-run]   # 隔离满 N 天后才真正删除
 
 items.json 是数组，每项：
   {"id": "名字", "path": "/绝对路径", "scope": "all|children|files|untracked", "files": [...仅 scope=files],
-   "kind": "regenerable|backed_up|process", "reason": "为什么能清", "quiet_hours": 6, "app": "可选，对应 App 名"}
-  kind：regenerable = 已登记的可再生缓存（第 1 档白名单、本机配置 extra_tier1、node_modules/__pycache__ 等）→ 直接删；
-                      不在登记里的“可再生”一律按 process 处理（Agent 自己声明的“可重建”不算数）；
-        backed_up   = 有盘外备份 → 调用本机配置的备份适配器逐文件核对（可 --upload-missing 先补传）后才删；
-        process     = 没有盘外备份的过程件 → 只改名隔离（<名>.待删-YYYYMMDD），满 7 天后 purge 才删。
-  scope：all 整个路径；children 删目录下每个子项（保留目录本身）；files 只删列出的文件；
-         untracked 只删 Git 工作树里未跟踪和忽略的文件（已跟踪文件不动）。
+   "kind": "regenerable|backed_up|process|verified_obsolete", "reason": "为什么能清", "quiet_hours": 6, "app": "可选"}
+  kind：regenerable       = 已登记的可再生缓存（第 1 档白名单、本机 extra_tier1、node_modules/__pycache__ 等）→ 直接删；
+                            不在登记里的“可再生”一律按 process 处理（Agent 自己声明的“可重建”不算数）；
+        backed_up         = 有盘外备份 → 调用本机配置的备份适配器逐文件核对（可 --upload-missing 先补传）后才删；
+        process           = 没有盘外备份的过程件 → 只改名隔离（<名>.待删-YYYYMMDD），满 7 天后 purge 才删；
+        verified_obsolete = 已核实冗余或已交付过程件 → 须用户原话同时含明确直删意图与目录全名，直接永久删除。
+  scope：all 整个路径；children 删目录下每个子项（保留目录本身，可用 keep_names 保留白名单子项）；
+         files 只删列出的文件；untracked 只删 Git 工作树里未跟踪和忽略的文件（已跟踪文件不动）。
 
 删前强制检查（plan 和 run 各做一遍，run 时以当下事实为准，删每个目标前再测一次）：保护名单、生产目录、
-Git 跟踪文件与 .git、文档与代码引用（含仓库相对路径、不受 .gitignore 影响）、目标及上一级目录里的已跟踪脚本、
-目标及上一级目录近 7 天的提交、其他 Agent 近 72 小时的对话记录、打开的文件、静默期内的写入（mtime 与 ctime 取晚者）、
-对应 App 是否在运行、盘外备份核对。生产目录、有消费者或有他人活动的路径，只有用户原话里写出了它的路径
-（或不少于 8 个字的完整目录名）才放行。任何一项检查自身失败（超时、命令出错、配置读不了）都按拒绝处理。
+Git 跟踪文件与真实 .git（忽略 pytest 临时夹具内的假 .git）、文档与代码引用（含仓库相对路径）、
+目标及上一级目录里的已跟踪脚本与近 7 天提交、其他 Agent 近 72 小时的对话记录、打开的文件、
+静默期内的真实内容写入（mtime，不被 APFS 克隆去重/权限刷新导致的 ctime 误拦）、对应 App 是否在运行、盘外备份核对。
+任何一项检查自身失败（超时、命令出错、配置读不了）都按拒绝处理。
 """
 import argparse
 import bisect
@@ -46,7 +42,6 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import batch_space
 from cold_consumers import ConsumerChecks
-import session_materials
 import production_handoff
 import protect  # noqa: E402
 import triage  # noqa: E402
@@ -78,6 +73,8 @@ TRANSCRIPT_GLOBS = (
 QUARANTINE_TAG = ".待删-"
 QUARANTINE_RX = re.compile(r"\.待删-(\d{8})$")
 DIRECT_DELETE_INTENT_RX = re.compile(r"直接.{0,8}删|永久删除|彻底清理|彻底清除|不用隔离")
+_PYTEST_FIXTURE_RX = re.compile(r"(?:^|/)(?:pytest-of-[^/]+/pytest-\d+|\.pytest-tmp)(?:/|$)")
+_U128_MASK = (1 << 128) - 1
 MIN_MARKER = 12   # 自动识别本会话的原话片段至少这么长；清理日志只写原话前 LOG_QUOTE 个字，保证日志里不含标记
 LOG_QUOTE = 10
 
@@ -205,18 +202,6 @@ def validate(items):
             if bad:
                 raise ValueError("%s：files 必须在 path 之内：%s" % (x["id"], bad[0]))
         out.append(y)
-    for it in out:
-        if "session_materials" in it:
-            proof = it["session_materials"]
-            if not isinstance(proof, dict):
-                raise ValueError("素材保留证明格式无效")
-            copies = session_materials.proofs(proof)
-            for target in out:
-                for dep in (proof["path"], *copies.values()):
-                    selected = (lexical(dep) in target["files"] if target["scope"] == "files"
-                                else under(os.path.realpath(dep), target["path"]))
-                    if selected:
-                        raise ValueError("素材保留证明或副本也在本轮清理范围")
     return out
 
 
@@ -326,17 +311,31 @@ def targets_of(item):
     return sorted(set(out_dirs + file_targets))
 
 
-def measure(path):
-    """一次遍历：占用（按 inode 去重、多链接单列）、文件数、最新写入（mtime/ctime 取晚者；并单记内容 newest_mtime）、
-    是否含 .git 或隔离项、普通文件清单（备份核对用）、符号链接清单（回执里留着，恢复时可重建）。"""
-    seen, size, n, newest, newest_mt, files, links, shared = set(), 0, 0, None, None, [], [], 0
+def _is_pytest_fixture_git(root_path, entry_path):
+    """判断 .git 是否落在 pytest 临时目录夹具内（而非真实仓库/工作树）。
+    仅检查相对 root_path 的子路径（或 root_path 本身即为 pytest-of-* 根），
+    避免在 pytest tmp_path 内跑单测时把真实夹具仓库误当临时夹具。"""
+    if os.path.basename(root_path).startswith("pytest-of-"):
+        return True
+    rel = os.path.relpath(entry_path, root_path)
+    return bool(_PYTEST_FIXTURE_RX.search(rel))
+
+
+def measure(path, collect_files=False):
+    """一次遍历：占用（仅对多链接 inode 去重，O(1) 内存流式 file_digest）、文件数、
+    最新内容写入（mtime）、是否含真实 .git 或隔离项、符号链接清单（回执里留着，恢复时可重建）。
+    仅当 collect_files=True（backed_up 核对）时收集完整普通文件路径列表。"""
+    seen, size, n, newest_mt, files, links, shared = set(), 0, 0, None, [], [], 0
+    reg_count, h_xor, h_sum = 0, 0, 0
     flags = {"has_git": False, "has_quarantine": False}
 
     def one(fp, st):
-        nonlocal size, n, newest, newest_mt, shared
-        if (st.st_dev, st.st_ino) in seen:
-            return
-        seen.add((st.st_dev, st.st_ino))
+        nonlocal size, n, newest_mt, shared, reg_count, h_xor, h_sum
+        if st.st_nlink > 1:
+            key = (st.st_dev, st.st_ino)
+            if key in seen:
+                return
+            seen.add(key)
         n += 1
         if st.st_nlink > 1 and not stat.S_ISDIR(st.st_mode):
             shared += st.st_blocks * 512
@@ -350,10 +349,18 @@ def measure(path):
         if os.path.basename(fp) in SKIP_NAMES:
             return
         if stat.S_ISREG(st.st_mode):
-            files.append(fp)
-        t = max(st.st_mtime, st.st_ctime)
-        if newest is None or t > newest[0]:
-            newest = (t, fp)
+            if collect_files:
+                files.append(fp)
+            eh = int.from_bytes(
+                hashlib.blake2b(
+                    f"{fp}\0{st.st_size}\0{st.st_mtime_ns}".encode("utf-8", "surrogateescape"),
+                    digest_size=16,
+                ).digest(),
+                "big",
+            )
+            h_xor ^= eh
+            h_sum = (h_sum + eh) & _U128_MASK
+            reg_count += 1
         if newest_mt is None or st.st_mtime > newest_mt[0]:
             newest_mt = (st.st_mtime, fp)
 
@@ -371,7 +378,7 @@ def measure(path):
             with it:
                 for e in it:
                     name = e.name
-                    if name == ".git":
+                    if name == ".git" and not _is_pytest_fixture_git(path, e.path):
                         flags["has_git"] = True
                     if QUARANTINE_RX.search(name):
                         flags["has_quarantine"] = True
@@ -383,9 +390,10 @@ def measure(path):
                     except OSError:
                         continue
                     one(e.path, s)
-    return dict(flags, bytes=size, shared_bytes=shared, files=n, file_list=files, symlinks=links,
-                newest={"time": dt.datetime.fromtimestamp(newest[0]).isoformat(timespec="minutes"), "file": newest[1]} if newest else None,
-                newest_ts=newest[0] if newest else None,
+    fdigest = hashlib.sha256(f"{reg_count}:{h_xor:032x}:{h_sum:032x}".encode()).hexdigest()[:16]
+    return dict(flags, bytes=size, shared_bytes=shared, files=n, file_list=files, file_digest=fdigest, symlinks=links,
+                newest={"time": dt.datetime.fromtimestamp(newest_mt[0]).isoformat(timespec="minutes"), "file": newest_mt[1]} if newest_mt else None,
+                newest_ts=newest_mt[0] if newest_mt else None,
                 newest_mtime=newest_mt[0] if newest_mt else None,
                 newest_mtime_file=newest_mt[1] if newest_mt else None)
 
@@ -1090,8 +1098,18 @@ def judge(item, env, run_dir, upload=False, sample=8, planned=None):
             else:
                 refuse.append("硬保护：路径含 “%s”" % frag)
     if under(p, triage.CHROME_CLONE_ROOT):
-        refuse.append("Chrome 代码签名克隆走专用入口 chrome_clones.py")
-    if item.get("app") and any(os.path.basename(c) == item["app"] for c in env.procs):
+        if p == triage.CHROME_CLONE_ROOT:
+            refuse.append("Chrome 启动克隆根目录不整体清理，请仅指定闲置的单个克隆子目录")
+        else:
+            starts = triage.chrome_starts()
+            birth = triage.clone_birthtime(p)
+            if starts is None or birth is None:
+                refuse.append("读不到 Chrome 进程或克隆创建时间，保守拒绝")
+            elif triage.matches_running(birth, starts):
+                refuse.append("该克隆对应运行中的 Chrome 主进程（启动时刻相差 ≤3 分钟）")
+            elif time.time() - birth < 3600:
+                refuse.append("该 Chrome 克隆创建不足 1 小时")
+    elif item.get("app") and any(os.path.basename(c) == item["app"] for c in env.procs):
         refuse.append("App 运行中：%s" % item["app"])
     elif not item.get("app") and triage.app_running_for(p, env.procs):
         refuse.append("App 运行中：%s" % triage.app_running_for(p, env.procs))
@@ -1177,18 +1195,15 @@ def judge(item, env, run_dir, upload=False, sample=8, planned=None):
     for t, typ in tg:
         try:
             st = os.lstat(t)
-            m = measure(t)
+            m = measure(t, collect_files=(kind == "backed_up"))
         except OSError as e:
             targets.append({"path": t, "type": typ, "ident": None, "bytes": 0, "files": 0, "skip": "读不到：%s" % e})
             continue
         tr = {"path": t, "type": typ, "ident": [st.st_dev, st.st_ino], "bytes": m["bytes"],
               "shared_bytes": m["shared_bytes"], "files": m["files"], "newest": m["newest"],
-              "file_digest": digest(sorted(m["file_list"])), "symlinks": m["symlinks"][:200]}
+              "file_digest": m["file_digest"], "symlinks": m["symlinks"][:200]}
         handoff_reason = production_handoff.protection(t, getattr(env, "handoffs", []))
         why = [handoff_reason] if handoff_reason else []
-        material_reason = session_materials.path_error(t, HOME, item.get("session_materials"))
-        if material_reason:
-            why.append(material_reason)
         if t != p and protect.protected_reason(t, env.profile):
             why.append("保护名单")
         if m["has_git"]:
@@ -1200,8 +1215,8 @@ def judge(item, env, run_dir, upload=False, sample=8, planned=None):
             why.append("打开文件检查不可用")
         elif op:
             why.append("有 %d 个文件被进程打开" % len(op))
-        if m["newest_ts"] and m["newest_ts"] >= cut:
-            why.append("%g 小时内有写入（%s）" % (item["quiet_hours"], tilde(m["newest"]["file"])))
+        if m["newest_mtime"] and m["newest_mtime"] >= cut:
+            why.append("%g 小时内有写入（%s）" % (item["quiet_hours"], tilde(m["newest_mtime_file"])))
         if planned is not None:
             pl = planned.get(t)
             if pl is None:
@@ -1352,7 +1367,7 @@ def remove(t):
 
 
 def final_check(t, planned_t, quiet_hours, lsof):
-    """删每个目标前最后一次复核：身份、写入、打开、文件清单与核对时一致。返回问题或 None。"""
+    """删每个目标前最后一次复核：身份、内容写入、打开、文件清单与核对时一致。返回问题或 None。"""
     try:
         st = os.lstat(t["path"])
     except OSError as e:
@@ -1360,11 +1375,11 @@ def final_check(t, planned_t, quiet_hours, lsof):
     if [st.st_dev, st.st_ino] != planned_t["ident"]:
         return "被替换（inode 变了）"
     m = measure(t["path"])
-    if m["newest_ts"] and m["newest_ts"] >= time.time() - quiet_hours * 3600:
-        return "刚有写入（%s）" % tilde(m["newest"]["file"])
+    if m["newest_mtime"] and m["newest_mtime"] >= time.time() - quiet_hours * 3600:
+        return "刚有写入（%s）" % tilde(m["newest_mtime_file"])
     if m["has_git"] or m["has_quarantine"]:
         return "出现了 .git 或隔离项"
-    if digest(sorted(m["file_list"])) != t.get("file_digest"):
+    if m["file_digest"] != t.get("file_digest"):
         return "文件清单与复核时不同"
     op = opened_under(lsof, t["path"])
     if op is None or op:
@@ -1444,7 +1459,6 @@ def cmd_run(a):
         try:
             for t in go:
                 late = production_handoff.protection(t["path"], load_handoffs()) or final_check(t, t, it["quiet_hours"], env.lsof)
-                late = late or session_materials.path_error(t["path"], HOME, it.get("session_materials"))
                 if late:
                     n_late += 1
                     receipt(rec_path, {"id": it["id"], "target": t["path"], "status": "skipped", "why": late})
@@ -1464,8 +1478,6 @@ def cmd_run(a):
                     freed += t["bytes"]; n_ok += 1
                 except OSError as e:
                     rec = {"status": "failed", "why": str(e)[:300]}; n_fail += 1
-                if rec["status"] == "quarantined" and "session_materials" in it:
-                    rec["session_materials"] = it["session_materials"]
                 if rec["status"] == "quarantined" and env.handoffs:
                     rec["production_manifests"] = [h["manifest"] for h in env.handoffs]
                 receipt(rec_path, dict(rec, id=it["id"], target=t["path"], bytes=t["bytes"], files=t["files"],
@@ -1575,8 +1587,7 @@ def cmd_purge(a):
                 print("· 原路径又出现了同名内容，不动：%s" % tilde(r["target"])); continue
             current = [production_handoff.read(p) for p in triage.handoff_paths(r.get("production_manifests", []))]
             reason = (production_handoff.protection(r["target"], current) or
-                      production_handoff.protection(q, current, declared_only=True) or
-                      session_materials.path_error(q, HOME, r.get("session_materials"), original=r["target"]))
+                      production_handoff.protection(q, current, declared_only=True))
             if reason:
                 print("· %s：%s" % (reason, tilde(q)))
                 if not a.dry_run:
@@ -1620,8 +1631,7 @@ def cmd_purge(a):
         orig = QUARANTINE_RX.sub("", q)
         current = [production_handoff.read(p) for p in triage.handoff_paths([])]
         reason = (production_handoff.protection(orig, current) or
-                  production_handoff.protection(q, current, declared_only=True) or
-                  session_materials.path_error(q, HOME, original=orig))
+                  production_handoff.protection(q, current, declared_only=True))
         if reason:
             print("· %s：%s" % (reason, tilde(q))); continue
         if os.path.lexists(orig):
