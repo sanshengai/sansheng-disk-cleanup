@@ -2,7 +2,7 @@
 name: sansheng-disk-cleanup
 description: 面向 AI 重度用户的 macOS 磁盘清理：判断 Agent 会话/生成图/工作树/构建与模型缓存能否清理，生成确认看板并复核释放。腾空间、磁盘满或阶段收尾时用。
 metadata:
-  version: "0.15.2"
+  version: "0.15.3"
 ---
 
 # 叁笙清理
