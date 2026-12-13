@@ -16,7 +16,7 @@ git status / merge-base）分档。只读：不删、不改、不写家目录。
 """
 import production_handoff
 
-import argparse, bisect, collections, glob, json, os, re, shlex, subprocess, sys, time
+import argparse, bisect, collections, glob, json, os, re, shlex, subprocess, sys, tempfile, time
 from urllib.parse import unquote
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -128,6 +128,20 @@ GENERIC_REF_BASENAMES = {
     "src", "data", "runs", "logs", "assets", "sessions", "conversations", "brain", "images", "videos",
     "dl", "store", "inspect", "packs", "drafts", "backups", "work", "workspace", "requests",
     "local", ".local", "public", "v1", "v2", "v3", "v4", "ark",
+    # 常见阶段/工程通用英文目录名（≥8 字符但无路径区分度，裸词检索会误中数万无关文件；路径形式照常检索）
+    "candidate", "candidates", "snapshot", "snapshots", "delivery", "baseline", "artifact", "artifacts",
+    "evidence", "release", "releases", "staging", "preview", "previews", "archive", "archives",
+    "results", "reports", "scripts", "devices", "content", "service", "services", "dynamic",
+    "review", "reviews", "history", "package", "packages", "modules", "project", "projects",
+    "default", "current", "testing", "fixtures", "samples", "downloads", "uploads", "exports", "imports",
+    "scratch", "sandbox", "runtime", "backend", "frontend", "android", "harmony", "desktop",
+    "browser", "browsers", "emulator", "emulators", "external", "internal", "shared", "common",
+    "vendor", "generated", "intermediate", "intermediates", "metadata", "manifest", "manifests",
+    "benchmark", "benchmarks", "coverage", "profile", "profiles", "reference", "references",
+    "template", "templates", "document", "documents", "resource", "resources", "settings",
+    "database", "databases", "migration", "migrations", "component", "components", "platform", "platforms",
+    "integration", "verification", "acceptance", "validation", "checkout", "checkpoint", "checkpoints",
+    "worktree", "worktrees", "subagents", "transcript", "transcripts",
 }
 
 
@@ -244,6 +258,175 @@ def is_production(path):
     return None
 
 
+# 引用扫描剪枝规则：不碰已跟踪目录与嵌套忽略脚本，只跳过 universal 构建/依赖/模拟器目录与忽略区内的多目录影子副本。
+REF_ALWAYS_PRUNE_DIRS = (
+    ".git", "node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".gradle", "oh_modules", ".hvigor", "DerivedData", "Pods",
+)
+REF_ALWAYS_PRUNE_PATTERNS = ("*.avd", ".venv*")
+REF_IGNORED_PRUNE_DIRS = (
+    "dist", "public", "www", "snapshot", "gradle",
+    ".astro", ".vite", ".next", ".nuxt", ".turbo", ".cache", ".venv", "venv",
+)
+REF_IGNORED_BUILD_SUBDIRS = (
+    "build/intermediates", "build/outputs", "build/generated", "build/default", "build/tmp",
+)
+REF_SHADOW_MAX_DEPTH = 7
+_REF_IGNORE_CACHE = {}
+_REF_IGNORE_TTL = 30.0
+
+
+def _escape_ignore_seg(seg):
+    out = []
+    for i, ch in enumerate(seg):
+        if ch in "\\[]*?" or (i == 0 and ch in "#!"):
+            out.append("\\" + ch)
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _escape_ignore_rel(rel):
+    parts = [p for p in rel.replace("\\", "/").split("/") if p and p != "."]
+    return "/".join(_escape_ignore_seg(p) for p in parts)
+
+
+def _join_rg_path(root, rel):
+    if not rel:
+        return rel
+    if os.path.isabs(rel):
+        return rel
+    if rel.startswith("./"):
+        rel = rel[2:]
+    return os.path.join(root, rel)
+
+
+def _ref_root_stamp(real_root):
+    def mt(p):
+        try:
+            return os.stat(p).st_mtime_ns
+        except OSError:
+            return 0
+    return (mt(real_root), mt(os.path.join(real_root, ".gitignore")), mt(os.path.join(real_root, ".git", "HEAD")))
+
+
+def _tracked_direct_children(repo_dir):
+    """返回 {顶层目录名: {直属已跟踪子项名}}；无提交或非 Git 仓库返回空 dict。"""
+    try:
+        p = subprocess.run(["git", "-C", repo_dir, "ls-files", "-z"], capture_output=True, timeout=30)
+    except (subprocess.TimeoutExpired, OSError):
+        return {}
+    if p.returncode != 0:
+        return {}
+    children = collections.defaultdict(set)
+    for raw in p.stdout.split(b"\0"):
+        if not raw:
+            continue
+        parts = raw.decode("utf-8", "surrogateescape").split("/", 2)
+        if len(parts) >= 2:
+            children[parts[0]].add(parts[1])
+    return dict(children)
+
+
+def _has_tracked_child(dir_path, expected):
+    if not expected:
+        return False
+    try:
+        with os.scandir(dir_path) as it:
+            for e in it:
+                if e.name in expected:
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def ref_ignore_lines(root, extra_exclude_rels=()):
+    """为 rg --no-ignore --ignore-file（cwd=root, target='.'）生成剪枝规则。
+    1. 全局只跳通用依赖/缓存/模拟器目录（不含手写脚本）；
+    2. 仅在 Git 顶层忽略目录内跳过构建输出目录，不碰已跟踪目录下的同名 dist/public；
+    3. 在忽略目录内识别与仓库顶层多目录结构及直属子项吻合的影子副本，只跳过吻合子目录，保留旁路脚本。"""
+    real_root = os.path.realpath(root)
+    now = time.monotonic()
+    stamp = _ref_root_stamp(real_root)
+    cached = _REF_IGNORE_CACHE.get(real_root)
+    if cached and (now - cached[0]) < _REF_IGNORE_TTL and cached[1] == stamp:
+        lines = list(cached[2])
+    else:
+        lines = [d + "/" for d in REF_ALWAYS_PRUNE_DIRS] + [p + "/" for p in REF_ALWAYS_PRUNE_PATTERNS]
+        rc, top_out, _ = run(["git", "-C", real_root, "rev-parse", "--show-toplevel"], timeout=10)
+        if rc == 0 and top_out.strip():
+            real_top = os.path.realpath(top_out.strip())
+            tracked_repo_children = _tracked_direct_children(real_top)
+            tracked_here = (set(tracked_repo_children) if real_top == real_root
+                            else set(_tracked_direct_children(real_root)))
+            try:
+                direct_dirs = [e.name for e in os.scandir(real_root)
+                               if e.is_dir(follow_symlinks=False) and e.name != ".git"]
+            except OSError:
+                direct_dirs = []
+            ign_top = []
+            if direct_dirs:
+                try:
+                    p_ig = subprocess.run(["git", "-C", real_root, "check-ignore", "--stdin"],
+                                          input="\n".join(direct_dirs) + "\n",
+                                          text=True, capture_output=True, timeout=30)
+                    if p_ig.returncode in (0, 1):
+                        ign_top = sorted({l for l in p_ig.stdout.splitlines() if l and l not in tracked_here})
+                except (subprocess.TimeoutExpired, OSError):
+                    ign_top = []
+            for t in ign_top:
+                et = _escape_ignore_rel(t)
+                for a in REF_IGNORED_PRUNE_DIRS:
+                    lines.append("/%s/**/%s/" % (et, a))
+                for b in REF_IGNORED_BUILD_SUBDIRS:
+                    lines.append("/%s/**/%s/" % (et, b))
+            walk_skip = set(REF_ALWAYS_PRUNE_DIRS) | set(REF_IGNORED_PRUNE_DIRS)
+            if len(tracked_repo_children) >= 2 and ign_top:
+                tracked_top = set(tracked_repo_children)
+                shadows = []
+                for top_name in ign_top:
+                    if top_name in walk_skip or top_name.endswith(".avd") or top_name.startswith(".venv"):
+                        continue
+                    stack = [(os.path.join(real_root, top_name), 1)]
+                    while stack:
+                        cur, depth = stack.pop()
+                        if depth > REF_SHADOW_MAX_DEPTH:
+                            continue
+                        try:
+                            with os.scandir(cur) as it:
+                                subs = [e for e in it if e.is_dir(follow_symlinks=False)]
+                        except OSError:
+                            continue
+                        ov = [e for e in subs if e.name in tracked_top]
+                        confirmed = ([e for e in ov if _has_tracked_child(e.path, tracked_repo_children[e.name])]
+                                     if len(ov) >= 2 else [])
+                        if len(confirmed) < 2:
+                            confirmed = []
+                        confirmed_names = {e.name for e in confirmed}
+                        for e in confirmed:
+                            shadows.append("/%s/" % _escape_ignore_rel(os.path.relpath(e.path, real_root)))
+                        for e in subs:
+                            if (e.name in confirmed_names or e.name in walk_skip
+                                    or e.name.endswith(".avd") or e.name.startswith(".venv")):
+                                continue
+                            stack.append((e.path, depth + 1))
+                lines.extend(sorted(set(shadows)))
+        _REF_IGNORE_CACHE[real_root] = (now, stamp, tuple(lines))
+    for rel in extra_exclude_rels or ():
+        er = _escape_ignore_rel(rel)
+        if er:
+            lines.append("/%s/" % er)
+    return lines
+
+
+def write_ref_ignore_file(root, extra_exclude_rels=()):
+    fd, path = tempfile.mkstemp(prefix="disk-cleanup-rg-", suffix=".ignore")
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        fh.write("\n".join(ref_ignore_lines(root, extra_exclude_rels)) + "\n")
+    return path
+
+
 def ledger_registered(path, timeout=30):
     """红线 1：路径名或父级相对片段出现在任一登记文件（如制作台账 sqlite）→ 视为登记在册。
     短/通用目录名（如 dl、v4）改搜两级后缀或相对路径，避免二进制表误中。"""
@@ -260,19 +443,27 @@ def ledger_registered(path, timeout=30):
         needle = (parent + "/" + base) if parent else base
     if len(needle) < 4:
         return []
-    cmd = ["rg", "-l", "-a", "-F", "--no-ignore", "--hidden"]
-    for g in LEDGER_GLOBS:
-        cmd += ["-g", g]
-    rc, out, _ = run(cmd + ["-e", needle, COWORK], timeout=timeout)
-    return [l for l in out.splitlines() if l]
+    igf = write_ref_ignore_file(COWORK)
+    try:
+        cmd = ["rg", "-l", "-a", "-F", "--no-ignore", "--hidden", "--ignore-file", igf]
+        for g in LEDGER_GLOBS:
+            cmd += ["-g", g]
+        rc, out, _ = run(cmd + ["-e", needle, "--", "."], timeout=timeout, cwd=COWORK)
+    finally:
+        try:
+            os.remove(igf)
+        except OSError:
+            pass
+    return [_join_rg_path(COWORK, l) for l in out.splitlines() if l]
 
 
 _REF_CACHE = {}
 
 
-def prefetch_refs(paths, timeout=180):
-    """性能：把所有候选的引用检查合成一次 rg（-o -F -f 模式文件），结果按关键字与路径边界回填缓存。
-    语义与 reference_hits 相同（只读）；超时则不填缓存，逐项回退。"""
+def prefetch_refs(paths, timeout=180, precomputed_doc_hits=None):
+    """性能：把所有候选的引用检查合成一次 rg（--null -o -F -f 模式文件），结果按关键字与路径边界回填缓存。
+    语义与 reference_hits 相同（只读）；超时则不填缓存，逐项回退。
+    precomputed_doc_hits 可选：{绝对文件路径: {命中字面串}}，由上层合并扫描后直接复用来避免重复扫工作区。"""
     paths = [p for p in paths if p and p.startswith(COWORK + "/")]
     if not paths or not os.path.isdir(COWORK):
         return
@@ -285,49 +476,77 @@ def prefetch_refs(paths, timeout=180):
             keymap.setdefault(k, set()).add(p)
     if not keymap:
         return
-    pf = os.path.join(TMP, "triage-ref-patterns-%d.txt" % os.getpid())
-    open(pf, "w", encoding="utf-8").write("\n".join(sorted(keymap)) + "\n")
-    cmd = ["rg", "-o", "-F", "-H", "--no-line-number", "--no-ignore", "--hidden", "--max-filesize", "8M",
-           "-g", "!.git", "-g", "!node_modules"]
-    for g in REF_DOC_GLOBS:
-        cmd += ["-g", g]
-    rc, out, _ = run(cmd + ["-f", pf, COWORK], timeout=timeout)
+    igf = write_ref_ignore_file(COWORK)
+    rc, out = 0, ""
     rc2, out2 = 0, ""
-    if LEDGER_GLOBS:
-        lkeys = sorted({k for p in paths for k in _ref_keys(p) if "/" in k or (len(k) >= 8 and k.lower() not in GENERIC_REF_BASENAMES)})
-        if lkeys:
-            lpf = pf + ".ledger"
-            open(lpf, "w", encoding="utf-8").write("\n".join(lkeys) + "\n")
-            lcmd = ["rg", "-o", "-a", "-F", "-H", "--no-line-number", "--no-ignore", "--hidden"]
-            for g in LEDGER_GLOBS:
-                lcmd += ["-g", g]
-            rc2, out2, _ = run(lcmd + ["-f", lpf, COWORK], timeout=timeout)
-            try:
-                os.remove(lpf)
-            except OSError:
-                pass
     try:
-        os.remove(pf)
-    except OSError:
-        pass
+        if precomputed_doc_hits is None:
+            fd, pf = tempfile.mkstemp(prefix="triage-ref-patterns-", suffix=".txt")
+            try:
+                with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                    fh.write("\n".join(sorted(keymap)) + "\n")
+                cmd = ["rg", "--null", "-o", "-F", "-H", "--no-line-number", "--no-ignore", "--hidden",
+                       "--max-filesize", "8M", "--ignore-file", igf]
+                for g in REF_DOC_GLOBS:
+                    cmd += ["-g", g]
+                rc, out, _ = run(cmd + ["-f", pf, "--", "."], timeout=timeout, cwd=COWORK)
+            finally:
+                try:
+                    os.remove(pf)
+                except OSError:
+                    pass
+        if LEDGER_GLOBS:
+            lkeys = sorted({k for p in paths for k in _ref_keys(p) if "/" in k or (len(k) >= 8 and k.lower() not in GENERIC_REF_BASENAMES)})
+            if lkeys:
+                lfd, lpf = tempfile.mkstemp(prefix="triage-ledger-patterns-", suffix=".txt")
+                try:
+                    with os.fdopen(lfd, "w", encoding="utf-8") as fh:
+                        fh.write("\n".join(lkeys) + "\n")
+                    lcmd = ["rg", "--null", "-o", "-a", "-F", "-H", "--no-line-number", "--no-ignore", "--hidden",
+                            "--ignore-file", igf]
+                    for g in LEDGER_GLOBS:
+                        lcmd += ["-g", g]
+                    rc2, out2, _ = run(lcmd + ["-f", lpf, "--", "."], timeout=timeout, cwd=COWORK)
+                finally:
+                    try:
+                        os.remove(lpf)
+                    except OSError:
+                        pass
+    finally:
+        try:
+            os.remove(igf)
+        except OSError:
+            pass
     if rc in (124, 127) or rc2 in (124, 127):
         return
     text_hits = {p: set() for p in paths}
     ledger_hits = {p: set() for p in paths}
-    for ln in out.splitlines():
-        fpath, sep, key = ln.partition(":")
-        if not sep:
-            continue
-        for p in keymap.get(key, ()):
-            if not fpath.startswith(p.rstrip("/") + "/"):
-                text_hits[p].add(fpath)
+    raw_doc_by_file = {}
+    if precomputed_doc_hits is not None:
+        raw_doc_by_file = precomputed_doc_hits
+    else:
+        for ln in out.splitlines():
+            fpath, sep, key = ln.partition("\0")
+            if sep and fpath:
+                raw_doc_by_file.setdefault(_join_rg_path(COWORK, fpath), set()).add(key)
+    all_raw = {rk for rks in raw_doc_by_file.values() for rk in rks}
+    all_keys = list(keymap.keys())
+    rk_to_keys = {rk: [k for k in all_keys if rk in k or k in rk] for rk in all_raw}
+    for fpath, rks in raw_doc_by_file.items():
+        for rk in rks:
+            for k in rk_to_keys.get(rk, ()):
+                for p in keymap.get(k, ()):
+                    if not fpath.startswith(p.rstrip("/") + "/"):
+                        text_hits[p].add(fpath)
     for ln in out2.splitlines():
-        fpath, sep, key = ln.partition(":")
-        if not sep:
+        fpath, sep, key = ln.partition("\0")
+        if not sep or not fpath:
             continue
-        for p in keymap.get(key, ()):
-            if not fpath.startswith(p.rstrip("/") + "/"):
-                ledger_hits[p].add(fpath)
+        fpath = _join_rg_path(COWORK, fpath)
+        for k in (key,) if key in keymap else [kk for kk in all_keys if key in kk or kk in key]:
+            for p in keymap.get(k, ()):
+                if not fpath.startswith(p.rstrip("/") + "/"):
+                    ledger_hits[p].add(fpath)
     file_to_ps = {}
     for p, fs in text_hits.items():
         for f in fs:
@@ -351,22 +570,33 @@ def reference_hits(path, timeout=60):
         return _REF_CACHE[path]
     """红线 2：在工作区的 AGENTS.md / README*.md / *.json 台账、脚本与 Skill 指令里搜有效关键字（rg -l -F）。
     返回命中文件列表；超时返回 None（= 引用未查，按“引用、问用户”处理）。"""
-    base = os.path.basename(path.rstrip("/"))
+    p = path.rstrip("/") or path
+    base = os.path.basename(p)
     if not os.path.isdir(COWORK) or not base:
         return []
-    keys = _ref_keys(path)
+    keys = _ref_keys(p)
     if not keys:
         return []
-    cmd = ["rg", "-l", "-F", "--no-ignore", "--hidden", "--max-filesize", "8M", "-g", "!.git", "-g", "!node_modules"]
-    for g in REF_DOC_GLOBS:
-        cmd += ["-g", g]
-    for k in keys:
-        cmd += ["-e", k]
-    rc, out, _ = run(cmd + [COWORK], timeout=timeout)
+    extra = (os.path.relpath(p, COWORK),) if p.startswith(COWORK + "/") and os.path.isdir(p) else ()
+    igf = write_ref_ignore_file(COWORK, extra_exclude_rels=extra)
+    try:
+        cmd = ["rg", "-l", "-F", "--no-ignore", "--hidden", "--max-filesize", "8M", "--ignore-file", igf]
+        for g in REF_DOC_GLOBS:
+            cmd += ["-g", g]
+        for k in keys:
+            cmd += ["-e", k]
+        rc, out, _ = run(cmd + ["--", "."], timeout=timeout, cwd=COWORK)
+    finally:
+        try:
+            os.remove(igf)
+        except OSError:
+            pass
     if rc in (124, 127):
         return None
-    hits = [l for l in out.splitlines() if l and not l.startswith(path.rstrip("/") + "/") and _file_has_ref_boundary(l, keys)]
-    return hits + ledger_registered(path)
+    hits = [f for l in out.splitlines() if l
+            for f in (_join_rg_path(COWORK, l),)
+            if not f.startswith(p + "/") and _file_has_ref_boundary(f, keys)]
+    return hits + ledger_registered(p)
 
 
 def backup_status(path):

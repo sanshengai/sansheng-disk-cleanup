@@ -613,3 +613,51 @@ def test_regenerable_cache_ignores_cleanup_tool_self_refs_but_keeps_real_code_re
     p2 = plan(world, [item(d)], text=f"同意删除：{d}")
     assert p2["results"][0]["status"] == "refused" and any("工具状态" in x for x in p2["results"][0]["refusals"])
     os.remove(real_script)
+
+
+def test_quick_act_prunes_shadow_copies_but_blocks_real_ignored_consumers(world, monkeypatch):
+    """影子副本与忽略区构建输出不误拦，但同级旁路脚本、嵌套忽略脚本与文档引用必须拦住。"""
+    w = world["work"]
+    monkeypatch.setattr(triage, "_REF_IGNORE_CACHE", {})
+    subprocess.run(["git", "-C", str(w), "init", "-q"], check=True)
+    mk(str(w / ".gitignore"), "_workspace/\napp/.local/\n")
+    mk(str(w / "app" / "web" / "main.py"), "print('main')\n")
+    mk(str(w / "ops" / "lib" / "util.py"), "print('util')\n")
+    subprocess.run(["git", "-C", str(w), "add", "-A"], check=True)
+    subprocess.run(["git", "-C", str(w), "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init"], check=True)
+
+    d = w / "_workspace" / "old-stage-20261201"
+    mk(str(d / "a.bin"))
+    needle = "_workspace/old-stage-20261201"
+
+    # 影子副本 + 忽略区 dist 引用目标：应被剪枝，不误拦
+    mk(str(w / "_workspace" / "stage" / "run1" / "app" / "web" / "main.py"), f"X = {needle!r}\n")
+    mk(str(w / "_workspace" / "stage" / "run1" / "ops" / "lib" / "util.py"), f"Y = {needle!r}\n")
+    mk(str(w / "_workspace" / "other" / "dist" / "bundle.js"), f"Z = {needle!r}\n")
+    r_ok = plan(world, [item(d, kind="process")])["results"][0]
+    assert r_ok["status"] == "ok", r_ok
+
+    # 反例 1：影子副本旁的编排脚本引用目标 -> 必须拦截
+    sib = mk(str(w / "_workspace" / "stage" / "run1" / "driver.py"), f"SRC = {needle!r}\n")
+    monkeypatch.setattr(triage, "_REF_CACHE", {})
+    r1 = plan(world, [item(d, kind="process")])["results"][0]
+    assert r1["status"] == "refused" and any("代码引用" in x for x in r1["refusals"]), r1
+    os.remove(sib)
+
+    # 反例 2：已跟踪目录里的嵌套忽略脚本引用目标 -> 必须拦截
+    nested = mk(str(w / "app" / ".local" / "local_job.py"), f"SRC = {needle!r}\n")
+    monkeypatch.setattr(triage, "_REF_CACHE", {})
+    r2 = plan(world, [item(d, kind="process")])["results"][0]
+    assert r2["status"] == "refused" and any("代码引用" in x for x in r2["refusals"]), r2
+    os.remove(nested)
+
+    # 反例 3：仅文档（AGENTS.md，不在 CODE_GLOBS 内）引用目标 -> 合并扫描仍须经文档引用拦截
+    doc = mk(str(w / "_workspace" / "handoff" / "AGENTS.md"), f"保留 {needle} 直到验收完成\n")
+    monkeypatch.setattr(triage, "_REF_CACHE", {})
+    r3 = plan(world, [item(d, kind="process")])["results"][0]
+    assert r3["status"] == "refused" and any("文档/台账引用" in x for x in r3["refusals"]), r3
+    os.remove(doc)
+
+    # 空输入检查
+    assert qa.multi_search([], []) == {}
+    assert qa.multi_search(["a/b"], []) == {}

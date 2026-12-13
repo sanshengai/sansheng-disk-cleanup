@@ -29,6 +29,7 @@ Git 跟踪文件与 .git、文档与代码引用（含仓库相对路径、不�
 import argparse
 import bisect
 import datetime as dt
+import fnmatch
 import glob
 import hashlib
 import json
@@ -63,13 +64,8 @@ SKIP_NAMES = {".DS_Store"}   # 只有它既不算写入、也不进备份核对�
 CODE_GLOBS = ("*.py", "*.sh", "*.ts", "*.js", "*.mjs", "*.cjs", "*.ps1", "*.psm1", "*.toml", "*.yaml", "*.yml", "*.json")
 CODE_EXT = (".py", ".sh", ".ts", ".js", ".mjs", ".cjs", ".ps1", ".psm1")
 REGEN_NAMES = {"node_modules", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache"}
-# 太常见的目录名不单独拿去搜（会被无关文件命中）
-GENERIC = {
-    "production", "frames", "cache", "caches", "tmp", "temp", "build", "dist", "out", "output", "outputs",
-    "src", "data", "runs", "logs", "assets", "sessions", "conversations", "brain", "images", "videos",
-    "dl", "store", "inspect", "packs", "drafts", "backups", "work", "workspace", "requests",
-    "local", ".local", "public", "v1", "v2", "v3", "v4", "ark",
-}
+# 太常见的目录名不单独拿去搜（会被无关文件命中），与 triage.GENERIC_REF_BASENAMES 保持一致
+GENERIC = set(triage.GENERIC_REF_BASENAMES)
 TRANSCRIPT_GLOBS = (
     HOME + "/.claude/projects/*/*.jsonl",
     HOME + "/.claude/projects/*/*/subagents/**/*.jsonl",
@@ -365,20 +361,28 @@ def measure(path):
     if not stat.S_ISDIR(st.st_mode):
         one(path, st)
     else:
-        for d, ds, fs in os.walk(path):
-            if ".git" in ds or ".git" in fs:
-                flags["has_git"] = True
-            for name in ds + fs:
-                if QUARANTINE_RX.search(name):
-                    flags["has_quarantine"] = True
-                fp = os.path.join(d, name)
-                try:
-                    s = os.lstat(fp)
-                except OSError:
-                    continue
-                if stat.S_ISDIR(s.st_mode):
-                    continue  # 目录本身不计；里面的内容会被走到
-                one(fp, s)
+        stack = [path]
+        while stack:
+            d = stack.pop()
+            try:
+                it = os.scandir(d)
+            except OSError:
+                continue
+            with it:
+                for e in it:
+                    name = e.name
+                    if name == ".git":
+                        flags["has_git"] = True
+                    if QUARANTINE_RX.search(name):
+                        flags["has_quarantine"] = True
+                    try:
+                        if e.is_dir(follow_symlinks=False):
+                            stack.append(e.path)
+                            continue
+                        s = e.stat(follow_symlinks=False)
+                    except OSError:
+                        continue
+                    one(e.path, s)
     return dict(flags, bytes=size, shared_bytes=shared, files=n, file_list=files, symlinks=links,
                 newest={"time": dt.datetime.fromtimestamp(newest[0]).isoformat(timespec="minutes"), "file": newest[1]} if newest else None,
                 newest_ts=newest[0] if newest else None,
@@ -419,42 +423,102 @@ def path_keys(item, top):
     return sorted(k for k in keys if k and k != ".")
 
 
-def multi_search(keys, paths, globs=(), timeout=300, max_filesize=None, no_ignore=True):
-    """先 rg --null -o -F 精确收集每个文件命中的字面串，再仅对命中文件的相关超集/子集关键字做边界核对
-    （既避免 rg -o 短键吞长键，又避免对全量未命中键重复扫几千个文件）。rg 超时、不存在或报错返回 None。"""
+def _match_basename_globs(fpath, globs):
+    base = os.path.basename(fpath)
+    return any(fnmatch.fnmatch(base, g) for g in globs)
+
+
+def _rg_raw_matches(keys, paths, globs=(), timeout=300, max_filesize=None, no_ignore=True):
+    """底层 rg --null -o -F 搜索；目录根走 triage 剪枝忽略文件（cwd=root, target='.'），单个文件直接传参。
+    超时、rg 不存在或报错返回 None，否则返回 {文件路径: {命中的字面串}}。"""
     keys = sorted({k for k in keys if k})
     if not keys or not paths:
         return {}
     fd, pf = tempfile.mkstemp(prefix="quick-act-keys-", suffix=".txt")
     with os.fdopen(fd, "w", encoding="utf-8") as fh:
         fh.write("\n".join(keys) + "\n")
-    cmd = ["rg", "--null", "-o", "-F", "-H", "--no-line-number", "--hidden", "-g", "!.git", "-g", "!node_modules"]
-    if no_ignore:
-        cmd.append("--no-ignore")
-    if max_filesize:
-        cmd += ["--max-filesize", max_filesize]
-    for g in globs:
-        cmd += ["-g", g]
-    try:
-        rc, out, err = sh(cmd + ["-f", pf, "--"] + list(paths), timeout=timeout)
-    finally:
-        os.remove(pf)
-    if rc in (124, 127) or rc not in (0, 1) and not out:
-        return None
+    dirs = [p for p in paths if os.path.isdir(p)]
+    non_dirs = [p for p in paths if not os.path.isdir(p)]
     raw_by_file = {}
-    all_raw = set()
-    for ln in out.splitlines():
-        fpath, sep, rk = ln.partition("\0")
-        if sep and fpath:
-            raw_by_file.setdefault(fpath, set()).add(rk)
-            all_raw.add(rk)
+    try:
+        def collect(out, root=None):
+            for ln in out.splitlines():
+                fpath, sep, rk = ln.partition("\0")
+                if sep and fpath:
+                    full = triage._join_rg_path(root, fpath) if root else fpath
+                    raw_by_file.setdefault(full, set()).add(rk)
+
+        if non_dirs:
+            cmd = ["rg", "--null", "-o", "-F", "-H", "--no-line-number", "--hidden", "-g", "!.git", "-g", "!node_modules"]
+            if no_ignore:
+                cmd.append("--no-ignore")
+            if max_filesize:
+                cmd += ["--max-filesize", max_filesize]
+            for g in globs:
+                cmd += ["-g", g]
+            rc, out, _ = sh(cmd + ["-f", pf, "--"] + non_dirs, timeout=timeout)
+            if rc in (124, 127) or (rc not in (0, 1) and not out):
+                return None
+            collect(out)
+
+        for d in dirs:
+            igf = None
+            try:
+                cmd = ["rg", "--null", "-o", "-F", "-H", "--no-line-number", "--hidden"]
+                if no_ignore:
+                    igf = triage.write_ref_ignore_file(d)
+                    cmd += ["--no-ignore", "--ignore-file", igf]
+                else:
+                    cmd += ["-g", "!.git", "-g", "!node_modules"]
+                if max_filesize:
+                    cmd += ["--max-filesize", max_filesize]
+                for g in globs:
+                    cmd += ["-g", g]
+                rc, out, _ = sh(cmd + ["-f", pf, "--", "."], timeout=timeout, cwd=d)
+            finally:
+                if igf:
+                    try:
+                        os.remove(igf)
+                    except OSError:
+                        pass
+            if rc in (124, 127) or (rc not in (0, 1) and not out):
+                return None
+            collect(out, root=d)
+    finally:
+        try:
+            os.remove(pf)
+        except OSError:
+            pass
+    return raw_by_file
+
+
+def _verify_raw_matches(keys, raw_by_file):
+    keys = sorted({k for k in keys if k})
+    if not keys or not raw_by_file:
+        return {}
+    all_raw = {rk for rks in raw_by_file.values() for rk in rks}
     rk_to_keys = {rk: [k for k in keys if rk in k or k in rk] for rk in all_raw}
     hits = {}
     for f, rks in raw_by_file.items():
         cands = {k for rk in rks for k in rk_to_keys.get(rk, ())}
+        if not cands:
+            continue
         for k in mentions(f, cands):
             hits.setdefault(k, set()).add(f)
     return hits
+
+
+def multi_search(keys, paths, globs=(), timeout=300, max_filesize=None, no_ignore=True):
+    """先 rg --null -o -F 精确收集每个文件命中的字面串，再仅对命中文件的相关超集/子集关键字做边界核对
+    （既避免 rg -o 短键吞长键，又避免对全量未命中键重复扫几千个文件）。rg 超时、不存在或报错返回 None。"""
+    keys = sorted({k for k in keys if k})
+    if not keys or not paths:
+        return {}
+    raw_by_file = _rg_raw_matches(keys, paths, globs=globs, timeout=timeout,
+                                  max_filesize=max_filesize, no_ignore=no_ignore)
+    if raw_by_file is None:
+        return None
+    return _verify_raw_matches(keys, raw_by_file)
 
 
 NAME_BYTE = re.compile(rb"[A-Za-z0-9_.\-]")
@@ -946,12 +1010,40 @@ class Env:
                 self.tops[it["id"]] = git_top(it["path"])
                 self.keys[it["id"]] = path_keys(it, self.tops[it["id"]])
         allk = {k for ks in self.keys.values() for k in ks}
-        roots = [r for r in dict.fromkeys([triage.COWORK if triage.COWORK and os.path.isdir(triage.COWORK) else None,
-                                           *self.tops.values()]) if r]
-        self.code = multi_search({k for k in allk if "/" in k}, roots, CODE_GLOBS, max_filesize="8M")
+        cowork = triage.COWORK if triage.COWORK and os.path.isdir(triage.COWORK) else None
+        roots = [r for r in dict.fromkeys([cowork, *self.tops.values()]) if r]
+        cowork_paths = [it["path"] for it in items if cowork and under(it["path"], cowork)]
+        code_keys = {k for k in allk if "/" in k}
+        simple_doc_globs = all(g and not g.startswith("!") and "/" not in g for g in triage.REF_DOC_GLOBS)
+        if cowork and cowork_paths and simple_doc_globs:
+            ref_keys = {k for p in cowork_paths for k in triage._ref_keys(p)}
+            merged_globs = tuple(dict.fromkeys(CODE_GLOBS + triage.REF_DOC_GLOBS))
+            raw_cowork = _rg_raw_matches(code_keys | ref_keys, [cowork], merged_globs, max_filesize="8M")
+            if raw_cowork is None:
+                self.code = None
+            else:
+                doc_raw = {f: rks for f, rks in raw_cowork.items() if _match_basename_globs(f, triage.REF_DOC_GLOBS)}
+                triage.prefetch_refs(cowork_paths, precomputed_doc_hits=doc_raw)
+                code_raw = {f: path_rks for f, rks in raw_cowork.items()
+                            if _match_basename_globs(f, CODE_GLOBS)
+                            for path_rks in ({rk for rk in rks if "/" in rk},) if path_rks}
+                real_cowork = os.path.realpath(cowork)
+                other_roots = [r for r in roots if os.path.realpath(r) != real_cowork]
+                if other_roots and code_keys:
+                    raw_other = _rg_raw_matches(code_keys, other_roots, CODE_GLOBS, max_filesize="8M")
+                    if raw_other is None:
+                        self.code = None
+                    else:
+                        for f, rks in raw_other.items():
+                            code_raw.setdefault(f, set()).update(rks)
+                        self.code = _verify_raw_matches(code_keys, code_raw)
+                else:
+                    self.code = _verify_raw_matches(code_keys, code_raw)
+        else:
+            self.code = multi_search(code_keys, roots, CODE_GLOBS, max_filesize="8M")
+            triage.prefetch_refs(cowork_paths)
         others = [f for f in self.transcripts if f not in self.mine]
         self.talk = multi_search(allk, others, max_filesize="64M") if not self.self_problem else None
-        triage.prefetch_refs([it["path"] for it in items if triage.COWORK and under(it["path"], triage.COWORK)])
         for top in sorted({t for t in self.tops.values() if t}):
             if top not in self.repo_tracked:
                 got = git_list(top, ".")
@@ -1120,9 +1212,8 @@ def judge(item, env, run_dir, upload=False, sample=8, planned=None):
                 why.append("封存后文件清单已变化")
         if why:
             tr["skip"] = "；".join(why)
-        else:
+        elif kind == "backed_up":
             files_all += m["file_list"]
-            tr["_files"] = m["file_list"]
         targets.append(tr)
     method = {"regenerable": "delete", "backed_up": "delete", "verified_obsolete": "delete", "process": "quarantine"}[kind]
     restore = {

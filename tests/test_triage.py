@@ -599,14 +599,23 @@ def test_generic_short_basenames_not_false_referenced(tmp_path, monkeypatch):
     (repo / "sub" / "dl").mkdir(parents=True)
     (repo / "proc" / "out").mkdir(parents=True)
     (repo / "proc" / "out2").mkdir(parents=True)
+    (repo / "stage" / "candidate").mkdir(parents=True)
+    (repo / "other" / "candidate").mkdir(parents=True)
+    (repo / "other" / "snapshot").mkdir(parents=True)
     (repo / "line" / "old-campaign-20261101").mkdir(parents=True)
-    (repo / "AGENTS.md").write_text("不要碰 proc/out2/a.bin；构建产物请看 dist 说明与 old-campaign-20261101。\n", encoding="utf-8")
+    (repo / "AGENTS.md").write_text(
+        "不要碰 proc/out2/a.bin 和 stage/candidate/a.json；构建产物请看 dist、candidate 与 snapshot 说明及 old-campaign-20261101。\n",
+        encoding="utf-8",
+    )
     monkeypatch.setattr(triage, "COWORK", str(repo))
     monkeypatch.setattr(triage, "LEDGER_GLOBS", ())
     monkeypatch.setattr(triage, "_REF_CACHE", {})
     assert triage.reference_hits(str(repo / "web" / "dist")) == []
     assert triage.reference_hits(str(repo / "sub" / "dl")) == []
     assert triage.reference_hits(str(repo / "proc" / "out")) == []
+    assert triage.reference_hits(str(repo / "other" / "candidate")) == []
+    assert triage.reference_hits(str(repo / "other" / "snapshot")) == []
+    assert any(h.endswith("AGENTS.md") for h in triage.reference_hits(str(repo / "stage" / "candidate")))
     assert any(h.endswith("AGENTS.md") for h in triage.reference_hits(str(repo / "proc" / "out2")))
     assert any(h.endswith("AGENTS.md") for h in triage.reference_hits(str(repo / "line" / "old-campaign-20261101")))
 
@@ -632,3 +641,90 @@ def test_active_android_system_image_gets_keep_hint(tmp_path):
     refs = triage.active_android_system_images(str(home))
     assert str(home / "Library" / "Android" / "sdk" / "system-images" / "android-36") in refs
     assert str(home / "Library" / "Android" / "sdk" / "system-images" / "android-34") not in refs
+
+
+def test_ref_ignore_prunes_ignored_artifacts_and_shadow_copies_only(tmp_path, monkeypatch):
+    """引用扫描只剪枝通用构建/缓存目录与忽略区内的多目录影子副本；已跟踪目录、嵌套忽略脚本、旁路脚本和误撞同名目录必须照常检出。"""
+    repo = tmp_path / "work"
+    _git_repo(repo, {
+        ".gitignore": "_workspace/\napp/.local/\n",
+        "app/web/main.py": "print('tracked')\n",
+        "app/api/server.py": "print('api')\n",
+        "ops/lib/util.py": "print('util')\n",
+        "ops/check.py": "print('check')\n",
+        "docs/dist/tracked_doc.py": "TARGET = '_workspace/old-batch-20261201'\n",
+    })
+    target = repo / "_workspace" / "old-batch-20261201"
+    target.mkdir(parents=True)
+    (target / "a.bin").write_bytes(b"x")
+    needle = "_workspace/old-batch-20261201"
+
+    # 必须检出的 4 类未跟踪/忽略消费者 + 1 个已跟踪 dist 消费者
+    nested_ign = repo / "app" / ".local" / "runner.py"
+    nested_ign.parent.mkdir(parents=True)
+    nested_ign.write_text(f"SRC = {needle!r}\n", encoding="utf-8")
+
+    active_ws = repo / "_workspace" / "active-task" / "run.py"
+    active_ws.parent.mkdir(parents=True)
+    active_ws.write_text(f"SRC = {needle!r}\n", encoding="utf-8")
+
+    stage = repo / "_workspace" / "stage [v1]" / "run1"
+    sibling = stage / "check.py"
+    sibling.parent.mkdir(parents=True)
+    sibling.write_text(f"SRC = {needle!r}\n", encoding="utf-8")
+
+    # 假撞名：忽略区里自建 app/ 与 ops/，但直属子项与仓库已跟踪结构不重合 -> 不得误剪
+    fake_app = repo / "_workspace" / "exp" / "app" / "custom_consumer.py"
+    fake_ops = repo / "_workspace" / "exp" / "ops" / "notes.md"
+    fake_app.parent.mkdir(parents=True)
+    fake_ops.parent.mkdir(parents=True)
+    fake_app.write_text(f"SRC = {needle!r}\n", encoding="utf-8")
+    fake_ops.write_text("unrelated\n", encoding="utf-8")
+
+    # 应当剪枝的影子副本（同时吻合仓库顶层目录及直属子项）、忽略区 dist、AVD
+    for rel in (
+        "_workspace/stage [v1]/run1/app/web/main.py",
+        "_workspace/stage [v1]/run1/ops/lib/util.py",
+        "_workspace/other/dist/bundle.js",
+        "_workspace/emu/Pixel.avd/config.json",
+    ):
+        fp = repo / rel
+        fp.parent.mkdir(parents=True, exist_ok=True)
+        fp.write_text(f"REF = {needle!r}\n", encoding="utf-8")
+
+    # 台账文件：活跃目录里应检出，影子副本内应剪枝
+    live_ledger = repo / "_workspace" / "active-task" / "registry.sqlite3"
+    live_ledger.write_bytes(b"SQLite" + needle.encode("utf-8"))
+    shadow_ledger = stage / "app" / "registry.sqlite3"
+    shadow_ledger.write_bytes(b"SQLite" + needle.encode("utf-8"))
+
+    monkeypatch.setattr(triage, "COWORK", str(repo))
+    monkeypatch.setattr(triage, "LEDGER_GLOBS", ("registry.sqlite3",))
+    monkeypatch.setattr(triage, "_REF_CACHE", {})
+    monkeypatch.setattr(triage, "_REF_IGNORE_CACHE", {})
+
+    want_docs = {
+        str(repo / "docs" / "dist" / "tracked_doc.py"),
+        str(nested_ign),
+        str(active_ws),
+        str(sibling),
+        str(fake_app),
+    }
+    want_all = want_docs | {str(live_ledger)}
+
+    got_single = set(triage.reference_hits(str(target)))
+    assert got_single == want_all
+    assert set(triage.ledger_registered(str(target))) == {str(live_ledger)}
+
+    monkeypatch.setattr(triage, "_REF_CACHE", {})
+    triage.prefetch_refs([str(target)])
+    assert set(triage._REF_CACHE[str(target)]) == want_all
+
+    # 空目录与非 Git 根目录应平滑降级，不报错
+    plain = tmp_path / "plain-empty"
+    plain.mkdir()
+    lines = triage.ref_ignore_lines(str(plain))
+    assert ".git/" in lines and "node_modules/" in lines
+    monkeypatch.setattr(triage, "COWORK", str(plain))
+    monkeypatch.setattr(triage, "_REF_CACHE", {})
+    assert triage.reference_hits(str(plain / "missing-dir")) == []
