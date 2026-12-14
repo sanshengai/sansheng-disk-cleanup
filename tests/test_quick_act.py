@@ -109,15 +109,17 @@ def test_recent_write_skips_target(world):
     assert r["status"] == "nothing" and "小时内有写入" in r["targets"][0]["skip"]
 
 
-def test_code_reference_blocks_unless_user_names_dir(world):
+def test_code_reference_blocks_without_approval_and_allows_simple_consent(world):
     d = world["work"] / "regen" / "旧季-长效实施-20261019"
     mk(str(d / "c9e03" / "07-v1.mp4"))
     mk(str(world["work"] / "gate.py"), "SRC = '%s/c9e03/07-v1.mp4'\n" % d)
-    p = plan(world, [item(d, kind="process")])
+    # 反例：未给出同意删除原话 -> 拦截并提示代码引用
+    p = plan(world, [item(d, kind="process")], text="只查一下这个目录状况")
     r = p["results"][0]
-    assert r["status"] == "refused" and any("代码引用" in x and "需用户点名" in x for x in r["refusals"])
-    p = plan(world, [item(d, kind="process")], text="把 旧季-长效实施-20261019 删掉")
-    assert p["results"][0]["status"] == "ok" and any("点名" in x for x in p["results"][0]["notes"])
+    assert r["status"] == "refused" and any("代码引用" in x and "明确同意" in x for x in r["refusals"])
+    # 正例：简短回复「同意」无需复述路径，提示记入 notes 后放行
+    p = plan(world, [item(d, kind="process")], text="同意")
+    assert p["results"][0]["status"] == "ok" and any("代码引用" in x for x in p["results"][0]["notes"])
 
 
 def test_regenerable_cache_referenced_by_code_is_tool_state_even_if_named(world, monkeypatch):
@@ -134,27 +136,32 @@ def test_regenerable_cache_referenced_by_code_is_tool_state_even_if_named(world,
     assert p["results"][0]["status"] == "ok"
 
 
-def test_other_agent_transcript_blocks_but_own_transcript_does_not(world):
+def test_other_agent_transcript_blocks_without_approval_and_records_note_on_consent(world):
     d = world["work"] / "proc" / "旧季过程件-20261020"
     mk(str(d / "x.bin"))
-    text = "战役树的旧过程文件全部删除掉"
-    (world["talk"] / "mine.jsonl").write_text(json.dumps({"text": text + " " + str(d)}, ensure_ascii=False))
-    p = plan(world, [item(d, kind="process")], text=text)
+    inspect_text = "盘点一下战役树的旧过程目录情况"
+    (world["talk"] / "mine.jsonl").write_text(json.dumps({"text": inspect_text + " " + str(d)}, ensure_ascii=False))
+    p = plan(world, [item(d, kind="process")], text=inspect_text)
     assert p["results"][0]["status"] == "ok"                     # 只有本会话提到：不挡
     (world["talk"] / "other.jsonl").write_text(json.dumps({"text": "继续用 " + str(d)}, ensure_ascii=False))
-    p = plan(world, [item(d, kind="process")], text=text)
+    p = plan(world, [item(d, kind="process")], text=inspect_text)
     r = p["results"][0]
     assert r["status"] == "refused" and any("其他 Agent" in x for x in r["refusals"])
-    # 声明成“可再生”也照样查他人活动（评审第 3 条）
-    p = plan(world, [item(d, kind="regenerable")], text=text)
+    # 声明成“可再生”也照样查他人活动（未同意时拦截）
+    p = plan(world, [item(d, kind="regenerable")], text=inspect_text)
     assert p["results"][0]["status"] == "refused"
+    # 用户简短「同意删除」后，记录他人活动提示并放行（不再逼用户复制完整路径）
+    p_ok = plan(world, [item(d, kind="process")], text="同意删除")
+    assert p_ok["results"][0]["status"] == "ok" and any("其他 Agent" in x for x in p_ok["results"][0]["notes"])
 
 
-def test_production_dir_needs_user_naming(world):
+def test_production_dir_blocks_without_approval_and_allows_consent(world):
     d = world["work"] / "成品" / "第一季"
     mk(str(d / "a.mp4"))
-    r = plan(world, [item(d, kind="process")])["results"][0]
+    r = plan(world, [item(d, kind="process")], text="先看看这个目录占用多大")["results"][0]
     assert r["status"] == "refused" and any("生产目录" in x for x in r["refusals"])
+    r_ok = plan(world, [item(d, kind="process")], text="同意删除")["results"][0]
+    assert r_ok["status"] == "ok" and any("生产目录" in x for x in r_ok["notes"])
 
 
 def test_authorized_scope_can_isolate_with_transcript_mentions(world):
@@ -162,7 +169,7 @@ def test_authorized_scope_can_isolate_with_transcript_mentions(world):
     cache = world["work"] / "regen" / "old-cache"
     mk(str(process / "a.bin"))
     mk(str(cache / "a.bin"))
-    text = "把上面列出的剩余项清理掉"
+    text = "盘点一下上面列出的剩余项范围"
     (world["talk"] / "mine.jsonl").write_text(json.dumps({"text": text}, ensure_ascii=False))
     (world["talk"] / "other.jsonl").write_text(f"See {process} and {cache}")
     items = [item(process, kind="process"), item(cache)]
@@ -257,7 +264,7 @@ def test_git_tracked_refused_and_untracked_scope(world):
     assert any("仓库根" in x for x in r["refusals"])
 
 
-def test_tracked_scripts_in_dir_block_untracked_cleanup(world):
+def test_tracked_scripts_in_dir_block_untracked_cleanup_without_approval(world):
     repo = world["tmp"] / "repo2"
     sub = repo / "season"
     mk(str(sub / "gate.py"), "print(1)\n")
@@ -265,7 +272,7 @@ def test_tracked_scripts_in_dir_block_untracked_cleanup(world):
     subprocess.run(["git", "-C", str(repo), "add", "season/gate.py"], check=True)
     subprocess.run(["git", "-C", str(repo), "-c", "user.email=t@t", "-c", "user.name=t", "commit", "-qm", "init"], check=True)
     mk(str(sub / "frames" / "00.png"))
-    r = plan(world, [item(sub, scope="untracked", kind="regenerable")])["results"][0]
+    r = plan(world, [item(sub, scope="untracked", kind="regenerable")], text="盘点一下这个目录")["results"][0]
     assert r["status"] == "refused" and any("已跟踪脚本" in x for x in r["refusals"])
 
 
@@ -291,11 +298,11 @@ def test_tampered_plan_is_rejected(world):
     d = world["work"] / "proc" / "旧过程件-20261001"
     mk(str(d / "x.bin"))
     mk(str(world["work"] / "gate.py"), "P = '%s'\n" % d)
-    p = plan(world, [item(d, kind="process")])
+    p = plan(world, [item(d, kind="process")], text="只看一下这个目录")
     assert p["results"][0]["status"] == "refused"
     f = os.path.join(world["run"], "quick-plan.json")
     j = json.load(open(f, encoding="utf-8"))
-    j["user_text"] += " 旧过程件-20261001"           # 事后往原话里补目录名
+    j["user_text"] = "同意删除"                      # 事后篡改计划里的用户原话
     j["results"][0]["status"] = "ok"
     json.dump(j, open(f, "w", encoding="utf-8"), ensure_ascii=False)
     with pytest.raises(SystemExit):
@@ -334,7 +341,7 @@ def test_code_refs_ignore_gitignore_and_longer_key_not_swallowed(world):
     b = world["work"] / "proc" / "out2"
     mk(str(a / "x.bin")); mk(str(b / "y.bin"))
     mk(str(world["work"] / "_ws" / "tree" / "gate.py"), "SRC = '%s/y.bin'\n" % b)   # 被 .gitignore 忽略的地方
-    p = plan(world, [item(a, kind="process"), item(b, kind="process")])
+    p = plan(world, [item(a, kind="process"), item(b, kind="process")], text="先盘点一下这两个目录")
     ra, rb = p["results"]
     assert rb["status"] == "refused" and any("代码引用" in x for x in rb["refusals"])
     assert not any("代码引用" in x for x in ra.get("refusals", []))
@@ -364,7 +371,7 @@ def test_lsof_physical_path_matches(world, monkeypatch):
 def test_self_transcript_ambiguous_or_unverified(world):
     d = world["work"] / "proc" / "旧过程件-20261005"
     mk(str(d / "x.bin"))
-    text = "战役树的旧过程文件全部删除掉吧"
+    text = "盘点一下战役树的旧过程目录情况"
     for n in ("s1.jsonl", "s2.jsonl"):
         (world["talk"] / n).write_text(json.dumps({"text": text + " " + str(d)}, ensure_ascii=False))
     r = plan(world, [item(d, kind="process")], text=text)["results"][0]
@@ -440,22 +447,22 @@ def _cold_world(world, monkeypatch, extra=("视频成品",)):
     monkeypatch.setattr(triage, "HARD_KEEP", ("cleanup-archive", "-slot", "/.git") + tuple(extra))
 
 
-def test_cold_batch_named_passes_user_hard_keep(world, monkeypatch):
+def test_cold_batch_approved_passes_user_hard_keep(world, monkeypatch):
     _cold_world(world, monkeypatch)
     d = world["work"] / "视频成品" / "旧季-20261001"
     mk(str(d / "ep1.mp4"))
     it = item(d, kind="backed_up", cold_batch="b1")
-    r = plan(world, [it], text="同意冷存并删除本地：视频成品/旧季-20261001")["results"][0]
+    r = plan(world, [it], text="同意删除")["results"][0]
     assert not any("硬保护" in x for x in r["refusals"]), r["refusals"]
-    assert any("已由用户点名放行" in x for x in r["notes"])
+    assert any("已由用户确认放行" in x for x in r["notes"])
 
 
-def test_cold_hard_keep_refused_without_naming_or_batch(world, monkeypatch):
+def test_cold_hard_keep_refused_without_approval_or_batch(world, monkeypatch):
     _cold_world(world, monkeypatch)
     d = world["work"] / "视频成品" / "旧季-20261001"
     mk(str(d / "ep1.mp4"))
-    r = plan(world, [item(d, kind="backed_up", cold_batch="b1")], text="低风险的直接删，证据充分的全部删")["results"][0]
-    assert any("硬保护" in x for x in r["refusals"])                    # 没点名
+    r = plan(world, [item(d, kind="backed_up", cold_batch="b1")], text="先看看这个目录占用")["results"][0]
+    assert any("硬保护" in x for x in r["refusals"])                    # 未同意删除
     r = plan(world, [item(d, kind="backed_up")], text="同意冷存并删除本地：视频成品/旧季-20261001")["results"][0]
     assert any("硬保护" in x for x in r["refusals"])                    # 不是冷存批次
 
@@ -500,19 +507,28 @@ def test_normalize_and_named_terminal_quirks_with_negatives(world):
 def test_verified_obsolete_gates_and_execution(world, monkeypatch):
     d = world["work"] / "proc" / "旧过程目录-20261101"
     mk(str(d / "a.bin"))
-    # 反例 1：缺明确直删意图词 -> 拒绝
+    # 空输入与非同意反例
+    assert not qa.has_delete_approval("")
+    assert not qa.has_delete_approval("   ")
+    assert not qa.has_delete_approval("不同意")
+    assert not qa.has_delete_approval("先看看，别删")
+    assert not qa.has_delete_approval(f"整理一下 {d}")
+    assert qa.has_delete_approval("同意")
+    assert qa.has_delete_approval("同意删除")
+    assert qa.has_delete_approval("ok")
+    # 反例 1：无同意意图 -> 拒绝
     r1 = plan(world, [item(d, kind="verified_obsolete")], text=f"整理一下 {d}")["results"][0]
-    assert r1["status"] == "refused" and any("直删意图" in x for x in r1["refusals"])
-    # 反例 2：未点名路径 -> 拒绝
-    r2 = plan(world, [item(d, kind="verified_obsolete")], text="直接永久删除不需要的文件")["results"][0]
-    assert r2["status"] == "refused" and any("明确写出路径" in x for x in r2["refusals"])
-    # 反例 3：即使点名且含直删意图，命中 HOME_RULES 的 Documents 也必须拒绝
+    assert r1["status"] == "refused" and any("明确同意" in x for x in r1["refusals"])
+    # 反例 2：明确否定 -> 拒绝
+    r2 = plan(world, [item(d, kind="verified_obsolete")], text="不同意，先别删")["results"][0]
+    assert r2["status"] == "refused" and any("明确同意" in x for x in r2["refusals"])
+    # 反例 3：即使同意删除，命中 HOME_RULES 的 Documents 也必须硬拒绝
     doc_dir = qa.HOME + "/Documents/Codex"
     monkeypatch.setattr(os.path, "lexists", lambda p, orig=os.path.lexists: True if p == doc_dir else orig(p))
-    r3 = plan(world, [item(doc_dir, kind="verified_obsolete")], text=f"直接永久删除 {doc_dir}")["results"][0]
+    r3 = plan(world, [item(doc_dir, kind="verified_obsolete")], text="同意删除")["results"][0]
     assert r3["status"] == "refused" and any("保护名单" in x for x in r3["refusals"])
-    # 正例：意图 + 点名 -> 直接永久删除（method=delete）并真删
-    p = plan(world, [item(d, kind="verified_obsolete")], text=f"直接永久删除 {d}")
+    # 正例：简短回复「同意」（无需复述完整路径与“不用隔离”）-> 直接永久删除并真删
+    p = plan(world, [item(d, kind="verified_obsolete")], text="同意")
     assert p["results"][0]["status"] == "ok" and p["results"][0]["method"] == "delete"
     rec = run(world, p["seal"])
     assert any(r.get("status") == "deleted" for r in rec) and not d.exists()
@@ -634,27 +650,28 @@ def test_quick_act_prunes_shadow_copies_but_blocks_real_ignored_consumers(world,
     mk(str(w / "_workspace" / "stage" / "run1" / "app" / "web" / "main.py"), f"X = {needle!r}\n")
     mk(str(w / "_workspace" / "stage" / "run1" / "ops" / "lib" / "util.py"), f"Y = {needle!r}\n")
     mk(str(w / "_workspace" / "other" / "dist" / "bundle.js"), f"Z = {needle!r}\n")
-    r_ok = plan(world, [item(d, kind="process")])["results"][0]
+    inspect = "只盘点一下这个旧阶段目录的使用情况"
+    r_ok = plan(world, [item(d, kind="process")], text=inspect)["results"][0]
     assert r_ok["status"] == "ok", r_ok
 
-    # 反例 1：影子副本旁的编排脚本引用目标 -> 必须拦截
+    # 反例 1：影子副本旁的编排脚本引用目标 -> 未同意前必须拦截
     sib = mk(str(w / "_workspace" / "stage" / "run1" / "driver.py"), f"SRC = {needle!r}\n")
     monkeypatch.setattr(triage, "_REF_CACHE", {})
-    r1 = plan(world, [item(d, kind="process")])["results"][0]
+    r1 = plan(world, [item(d, kind="process")], text=inspect)["results"][0]
     assert r1["status"] == "refused" and any("代码引用" in x for x in r1["refusals"]), r1
     os.remove(sib)
 
-    # 反例 2：已跟踪目录里的嵌套忽略脚本引用目标 -> 必须拦截
+    # 反例 2：已跟踪目录里的嵌套忽略脚本引用目标 -> 未同意前必须拦截
     nested = mk(str(w / "app" / ".local" / "local_job.py"), f"SRC = {needle!r}\n")
     monkeypatch.setattr(triage, "_REF_CACHE", {})
-    r2 = plan(world, [item(d, kind="process")])["results"][0]
+    r2 = plan(world, [item(d, kind="process")], text=inspect)["results"][0]
     assert r2["status"] == "refused" and any("代码引用" in x for x in r2["refusals"]), r2
     os.remove(nested)
 
     # 反例 3：仅文档（AGENTS.md，不在 CODE_GLOBS 内）引用目标 -> 合并扫描仍须经文档引用拦截
     doc = mk(str(w / "_workspace" / "handoff" / "AGENTS.md"), f"保留 {needle} 直到验收完成\n")
     monkeypatch.setattr(triage, "_REF_CACHE", {})
-    r3 = plan(world, [item(d, kind="process")])["results"][0]
+    r3 = plan(world, [item(d, kind="process")], text=inspect)["results"][0]
     assert r3["status"] == "refused" and any("文档/台账引用" in x for x in r3["refusals"]), r3
     os.remove(doc)
 
@@ -780,3 +797,37 @@ def test_chrome_clone_inline_guard_and_codex_sqlite_protection(world, monkeypatc
     p_db = plan(world, [item(db, kind="process")], text=f"请清理 {db}")
     assert p_db["results"][0]["status"] == "refused"
     assert any("保护名单" in x for x in p_db["results"][0]["refusals"])
+
+
+def test_short_consent_verified_obsolete_and_empty_or_refusal_counterexamples(world):
+    """简短「同意」无需复述路径即可直删已核实过程件，空文本或拒绝语仍被严格拦截。"""
+    d = world["work"] / "proc" / "completed-stage-20261201"
+    mk(str(d / "artifact.bin"))
+    (world["talk"] / "other.jsonl").write_text(json.dumps({"text": "done " + str(d)}, ensure_ascii=False))
+
+    # 空文本与无意义的短字符被 cmd_plan 直接拒绝
+    f = world["tmp"] / "items-short.json"
+    f.write_text(json.dumps([item(d, kind="verified_obsolete")], ensure_ascii=False))
+    for bad in ("", "   ", "x"):
+        with pytest.raises(SystemExit):
+            qa.main(["plan", "--items", str(f), "--user-text", bad, "--run", world["run"]])
+
+    # 简短「同意」直接通过（含先前对话提示记入 notes）并完成删除
+    p = plan(world, [item(d, kind="verified_obsolete")], text="同意")
+    r = p["results"][0]
+    assert r["status"] == "ok" and r["method"] == "delete"
+    assert any("其他 Agent" in x for x in r["notes"])
+    rec = run(world, p["seal"])
+    assert any(x.get("status") == "deleted" for x in rec) and not d.exists()
+
+    # 提前 purge 孤儿隔离项：允许「同意」，拒绝「先别删」
+    odir = world["work"] / "orphans-short"
+    import datetime as dt
+    old_day = (dt.datetime.now(dt.timezone(dt.timedelta(hours=8))) - dt.timedelta(days=1)).strftime("%Y%m%d")
+    q = mk(str(odir / f"old.bin.待删-{old_day}"))
+    early = time.time() - 10 * 86400
+    os.utime(q, (early, early))
+    with pytest.raises(SystemExit):
+        qa.main(["purge", "--orphan-scan", str(odir), "--days", "0", "--user-text", "先别删"])
+    qa.main(["purge", "--orphan-scan", str(odir), "--days", "0", "--user-text", "同意"])
+    assert not os.path.exists(q)

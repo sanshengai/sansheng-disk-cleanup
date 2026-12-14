@@ -26,6 +26,6 @@ AI Agent 会话记录**不再单独做重型专场流程**，而是作为常规�
 - **文件/目录级清理**：直接纳入本轮 `items.json`，走 `scripts/quick_act.py plan` → `run`：
   - 未核对盘外备份的旧会话目录默认用 `kind="process"`（改名隔离 `<名>.待删-YYYYMMDD`，7 天反悔期）；
   - 已有盘外备份用 `kind="backed_up"`；
-  - 用户在原话里明确点名目录并要求直删时可用 `kind="verified_obsolete"`。
+  - 在对话里列清清单并获用户本轮同意（如“同意”“同意删除”）后可用 `kind="verified_obsolete"` 直接永久删除，无需让用户复述完整路径。
 - **原生 CLI 清理**：Codex 单线程需要同步更新状态库时，优先用 `codex delete --force <uuid>`（让工具自己维护索引，事后如需压缩数据库由原生机制处理）；Grok 单会话可用 `grok sessions delete <id>`。
 - **控制源头增长**：若发现某工具长期不清理导致反复撑满，可在清理完成后给用户提一句保留策略建议，但未经同意不擅自修改工具配置。

@@ -12,7 +12,7 @@ items.json 是数组，每项：
                             不在登记里的“可再生”一律按 process 处理（Agent 自己声明的“可重建”不算数）；
         backed_up         = 有盘外备份 → 调用本机配置的备份适配器逐文件核对（可 --upload-missing 先补传）后才删；
         process           = 没有盘外备份的过程件 → 只改名隔离（<名>.待删-YYYYMMDD），满 7 天后 purge 才删；
-        verified_obsolete = 已核实冗余或已交付过程件 → 须用户原话同时含明确直删意图与目录全名，直接永久删除。
+        verified_obsolete = 已核实冗余或已交付过程件 → 用户本轮明确同意（如“同意”“同意删除”）即直接永久删除，无需复述完整路径。
   scope：all 整个路径；children 删目录下每个子项（保留目录本身，可用 keep_names 保留白名单子项）；
          files 只删列出的文件；untracked 只删 Git 工作树里未跟踪和忽略的文件（已跟踪文件不动）。
 
@@ -52,7 +52,7 @@ KINDS = {
     "regenerable": "可再生",
     "backed_up": "有盘外备份",
     "process": "过程件（无盘外备份）",
-    "verified_obsolete": "已核实冗余或已交付过程件（用户点名直删）",
+    "verified_obsolete": "已核实冗余或已交付过程件（用户同意后直删）",
 }
 SCOPES = ("all", "children", "files", "untracked")
 SKIP_NAMES = {".DS_Store"}   # 只有它既不算写入、也不进备份核对；*.lock 等是真实内容
@@ -73,6 +73,26 @@ TRANSCRIPT_GLOBS = (
 QUARANTINE_TAG = ".待删-"
 QUARANTINE_RX = re.compile(r"\.待删-(\d{8})$")
 DIRECT_DELETE_INTENT_RX = re.compile(r"直接.{0,8}删|永久删除|彻底清理|彻底清除|不用隔离")
+DELETE_APPROVAL_RX = re.compile(
+    r"同意|确认|批准|可以|好的|行|删|清|移除|去掉|执行|放行|直接|永久|不用隔离"
+    r"|\b(?:ok|okay|yes|yep|approve|approved|confirm|confirmed|delete|remove|clean|proceed|go\s+ahead)\b",
+    re.I,
+)
+DELETE_REFUSAL_RX = re.compile(
+    r"不同意|别删|不要删|不用删|先别删|暂停|取消|算了|只查|只看|先看看|不删|放弃"
+    r"|\b(?:no|nope|cancel|stop|abort|decline|reject|don't|do\s+not|read[- ]?only)\b",
+    re.I,
+)
+
+
+def has_delete_approval(user_text):
+    """用户本轮是否明确同意清理/删除（允许“同意”“同意删除”“删吧”“ok”“yes”等简短回复，拒绝空文本、否定句与仅查看请求）。"""
+    s = (user_text or "").strip()
+    if not s:
+        return False
+    if DELETE_REFUSAL_RX.search(s):
+        return False
+    return bool(DELETE_APPROVAL_RX.search(s))
 _PYTEST_FIXTURE_RX = re.compile(r"(?:^|/)(?:pytest-of-[^/]+/pytest-\d+|\.pytest-tmp)(?:/|$)")
 _U128_MASK = (1 << 128) - 1
 MIN_MARKER = 12   # 自动识别本会话的原话片段至少这么长；清理日志只写原话前 LOG_QUOTE 个字，保证日志里不含标记
@@ -752,6 +772,8 @@ def self_transcripts(files, user_text, extra):
         mine.add(x)
     if not mine:
         if not marker:
+            if has_delete_approval(user_text):
+                return set(), None
             return set(), "原话太短，无法自动识别本会话记录；请用 --self-transcript 指明"
         hits = multi_search([marker], files, no_ignore=True, max_filesize="64M")
         if hits is None:
@@ -1060,12 +1082,12 @@ class Env:
                 self.repo_commits[top] = _prefetch_repo_commits(top, self.commit_days)
 
 
-def judge(item, env, run_dir, upload=False, sample=8, planned=None):
+def judge(item, env, run_dir, upload=False, sample=8, planned=None, planned_talks=None):
     """返回 {status, method, refusals, notes, targets, ...}。planned 给出 plan 时的目标身份（run 时比对）。"""
     p, refuse, notes, block = item["path"], [], [], []
     kind = effective_kind(item)
     res = {"id": item["id"], "path": p, "scope": item["scope"], "kind": kind, "declared_kind": item["kind"],
-           "reason": item["reason"]}
+           "reason": item["reason"], "transcript_hits": []}
     if not os.path.lexists(p):
         return dict(res, status="absent", refusals=["路径已不存在"], notes=[], targets=[])
     if kind != item["kind"]:
@@ -1090,11 +1112,13 @@ def judge(item, env, run_dir, upload=False, sample=8, planned=None):
             return dict(res, status="refused", refusals=[row["local_action"]], notes=[], targets=[],
                         reverse_symlinks=row["reverse_symlinks"])
     user_hard = tuple(triage.LOCAL.get("hard_keep_extra") or ())
-    cold_named = kind == "backed_up" and bool(item.get("cold_batch")) and named(item, None, env.user_text)
+    cold_ok = kind == "backed_up" and bool(item.get("cold_batch")) and (
+        named(item, None, env.user_text) or has_delete_approval(env.user_text)
+    )
     for frag in triage.HARD_KEEP:
         if frag in p and not (frag == "cleanup-archive" and kind == "backed_up"):
-            if cold_named and frag in user_hard:
-                notes.append("硬保护词 “%s” 已由用户点名放行：冷存批次 %s，盘外副本由适配器逐个核对" % (frag, item["cold_batch"]))
+            if cold_ok and frag in user_hard:
+                notes.append("硬保护词 “%s” 已由用户确认放行：冷存批次 %s，盘外副本由适配器逐个核对" % (frag, item["cold_batch"]))
             else:
                 refuse.append("硬保护：路径含 “%s”" % frag)
     if under(p, triage.CHROME_CLONE_ROOT):
@@ -1170,6 +1194,12 @@ def judge(item, env, run_dir, upload=False, sample=8, planned=None):
         if th is None:
             refuse.append("对话记录检查失败（超时或 rg 出错）")
         elif th:
+            res["transcript_hits"] = list(th)
+            if planned is not None:
+                seen_talks = set(planned_talks or ())
+                fresh = [f for f in th if f not in seen_talks]
+                if fresh:
+                    refuse.append("封存后有其他 Agent 对话新提到它（%d 个会话，如 %s）" % (len(fresh), tilde(fresh[0])))
             activity = "其他 Agent 近 %g 小时的对话提到它（%d 个会话，如 %s）" % (
                 env.activity_hours, len(th), tilde(th[0]))
             if kind == "process" and env.isolate_authorized:
@@ -1177,15 +1207,13 @@ def judge(item, env, run_dir, upload=False, sample=8, planned=None):
             else:
                 block.append(activity)
     if kind == "verified_obsolete":
-        if not DIRECT_DELETE_INTENT_RX.search(env.user_text or ""):
-            refuse.append("直接永久删除（verified_obsolete）要求用户原话含明确直删意图（如“直接永久删除”/“不用隔离”）")
-        if not named(item, top, env.user_text):
-            refuse.append("直接永久删除（verified_obsolete）需用户在原话里明确写出路径或完整目录名“%s”" % os.path.basename(p))
+        if not has_delete_approval(env.user_text):
+            refuse.append("直接永久删除（verified_obsolete）需要用户本轮明确同意（如「同意」「同意删除」），空文本、否定或仅查看请求不放行")
     if block:
-        if named(item, top, env.user_text):
-            notes.append("用户原话点名了该路径，以下信号已告知仍放行：" + "；".join(block))
+        if named(item, top, env.user_text) or has_delete_approval(env.user_text):
+            notes.append("用户已本轮确认，以下风险提示已核查放行：" + "；".join(block))
         else:
-            refuse.append("需用户点名确认（原话里写出路径或完整目录名“%s”）：%s" % (os.path.basename(p), "；".join(block)))
+            refuse.append("需用户明确同意删除（如「同意」「同意删除」）：%s" % "；".join(block))
     # 逐个目标：身份、占用、打开、写入
     try:
         tg = targets_of(item)
@@ -1233,7 +1261,7 @@ def judge(item, env, run_dir, upload=False, sample=8, planned=None):
     method = {"regenerable": "delete", "backed_up": "delete", "verified_obsolete": "delete", "process": "quarantine"}[kind]
     restore = {
         "regenerable": "无需恢复：可再生（%s）" % item["reason"],
-        "verified_obsolete": "不可恢复（用户点名直接永久删除：%s）" % item["reason"],
+        "verified_obsolete": "不可恢复（用户已确认直接永久删除：%s）" % item["reason"],
         "process": None,
         "backed_up": None,
     }[kind]
@@ -1333,8 +1361,9 @@ def cmd_plan(a):
     if prob:
         raise SystemExit(prob)
     items = validate(json.load(open(a.items, encoding="utf-8")))
-    if len(a.user_text.strip()) < 4:
-        raise SystemExit("必须给出用户的实际原话（--user-text）")
+    trimmed = (a.user_text or "").strip()
+    if not trimmed or (len(trimmed) < 4 and not has_delete_approval(trimmed)):
+        raise SystemExit("必须给出用户的实际确认原话（--user-text，如「同意」「同意删除」）")
     os.makedirs(a.run, exist_ok=True)
     env = Env(a.user_text, a.self_transcript, a.activity_hours)
     env.isolate_authorized = a.isolate_authorized
@@ -1419,8 +1448,9 @@ def cmd_run(a):
             totals["skipped"] += 1
             continue
         planned = {t["path"]: t for t in planned_rows[it["id"]]["targets"] if "skip" not in t}
+        planned_talks = planned_rows[it["id"]].get("transcript_hits") or []
         env.refresh_lsof(force=False)
-        r = judge(it, env, a.run, upload=False, sample=a.verify_sample, planned=planned)
+        r = judge(it, env, a.run, upload=False, sample=a.verify_sample, planned=planned, planned_talks=planned_talks)
         if r["status"] != "ok" or r["method"] != planned_rows[it["id"]]["method"]:
             totals["skipped"] += 1
             why = r.get("refusals") or [t["skip"] for t in r["targets"] if "skip" in t] or [r["status"]]
@@ -1562,8 +1592,8 @@ def cmd_purge(a):
         rec_paths += _all_receipt_paths()
     rec_paths = list(dict.fromkeys(rec_paths))
     if a.orphan_scan and a.days < 7:
-        if not a.user_text or ".待删-" not in a.user_text:
-            raise SystemExit("对 --orphan-scan 提前清理（--days < 7）必须传入含 “.待删-” 的 --user-text")
+        if not (has_delete_approval(a.user_text) or ".待删-" in (a.user_text or "")):
+            raise SystemExit("对 --orphan-scan 提前清理（--days < 7）必须传入用户的明确同意（--user-text，如「同意」）")
     cut = time.time() - a.days * 86400
     lsof = open_paths()
     profile = protect.load_profile()

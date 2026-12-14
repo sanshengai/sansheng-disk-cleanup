@@ -42,14 +42,11 @@ python3 scripts/quick_act.py run   --run "$RUN" --seal <封存码>           # �
 - **`kind` 语义与硬门禁**：
   - `regenerable`：仅当路径落在已登记可再生缓存（`triage.TIER1`、本机 `extra_tier1` 或 `node_modules`/`__pycache__`/`.pytest_cache` 等）才直接删；否则自动降级为 `process`（隔离）。
   - `backed_up`：调用本机 `offdisk_backup.adapter` 逐文件核对台账并抽样回读，全部一致才直接删。
-  - `process`：无盘外备份的过程件，一律只改名隔离（`<名>.待删-YYYYMMDD`，瞬时可撤销，满 7 天才 `purge`）。
-  - `verified_obsolete`：已核实冗余或已交付的过程件，要求用户原话**同时**含明确直删意图（如“直接永久删除”/“不用隔离”）与路径或完整目录名，才直接永久删除。
+  - `process`：需留 7 天反悔期的过程件，改名隔离（`<名>.待删-YYYYMMDD`，瞬时可撤销，满 7 天 `purge` 才删）。
+  - `verified_obsolete`：已查清冗余或已交付的过程件，在对话里列清清单并获用户本轮明确同意（如“同意”“同意删除”“ok”）后直接永久删除，**无需让用户复制完整路径或“不用隔离”**；空文本、拒绝语或纯查看请求仍严格拦截。
 - **执行器内建防误删复核（`plan`、`run` 与逐目标删除前各核一次）**：
-  - `protect.py` 保护名单与家目录/工作区第一层防整体删除；
-  - 生产目录、Git 跟踪文件与真实 `.git`（自动豁免 `pytest-of-*/pytest-N/` 与 `.pytest-tmp/` 内的单测假 `.git`）；
-  - 文档与代码引用（忽略历史报告与回执，不误拦）、目标及父级已跟踪脚本与近 7 天提交、其他 Agent 近 72 小时对话记录；
-  - `lsof` 打开文件、对应 App 运行状态（Chrome 克隆按运行中主进程精确匹配）、静默期内真实内容写入（基于 `mtime`，不被 APFS 克隆去重刷新的 `ctime` 误拦）；
-  - O(1) 内存流式 `file_digest` 与 inode 身份校验，封存后任何新增、删除或内容修改立即拒删。
+  - 硬保护永不放行：`protect.py` 保护名单、家目录/工作区第一层目录、Git 跟踪文件与真实 `.git`（自动豁免 `pytest-of-*/pytest-N/` 与 `.pytest-tmp/` 内的单测假 `.git`）、代码引用的可再生工具状态缓存、`lsof` 打开文件、对应 App/Chrome 运行状态、静默期内真实内容写入（`mtime`）、封存后新增的其他 Agent 对话及 O(1) 流式 `file_digest`/inode 篡改；
+  - 软提示可随本轮同意放行并留痕：生产目录、普通过程件的代码/文档引用、同级已跟踪脚本、近期提交与封存前其他 Agent 提及，核查后随用户本轮同意记入 `notes` 与清理日志，不再强制用户复述目录名。
 
 ## 2. 隔离区清理与恢复
 
@@ -60,7 +57,7 @@ python3 scripts/quick_act.py purge --all --days 7 --dry-run   # 先预演
 python3 scripts/quick_act.py purge --all --days 7             # 满 7 天且无写入、无占用、原路径未重建才删
 ```
 
-对历史上没有回执的遗留隔离目录，可加 `--orphan-scan <目录>`；提前清空（`--days < 7`）须传含 `.待删-` 的 `--user-text`。
+对历史上没有回执的遗留隔离目录，可加 `--orphan-scan <目录>`；提前清空（`--days < 7`）须传用户同意原话（`--user-text`，如“同意”）。
 
 ### 恢复核对
 
