@@ -16,7 +16,7 @@ git status / merge-base）分档。只读：不删、不改、不写家目录。
 """
 import production_handoff
 
-import argparse, bisect, collections, glob, json, os, re, shlex, subprocess, sys, tempfile, time
+import argparse, bisect, collections, ctypes, fcntl, glob, json, os, re, shlex, struct, subprocess, sys, tempfile, time
 from urllib.parse import unquote
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -28,6 +28,7 @@ except Exception:  # noqa: BLE001
     protect = None
 
 HOME = os.path.expanduser("~")
+_INIT_HOME = HOME
 TMP = os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
 STAT = "/usr/bin/stat"  # 本机 PATH 里可能是 GNU stat，BSD 参数会报错
 GB = 1024 ** 3   # 本报告全程用 GiB（1024³），与 /bin/df 一致
@@ -1247,17 +1248,37 @@ def breadth_first(ctx):
     ctx.mark("du_breadth", t)
 
 
-TOOL_REF_GLOBS = ("*.py", "*.mjs", "*.cjs", "*.js", "*.ts", "*.ps1", "*.psm1", "*.sh", "*.json")
+TOOL_REF_GLOBS = ("*.py", "*.mjs", "*.cjs", "*.js", "*.ts", "*.ps1", "*.psm1", "*.sh", "*.toml", "*.yaml", "*.yml", "*.json")
 TOOL_REF_SKIP_RX = re.compile(
     r"/_archive/|/disk-watch/|/\.sansheng/disk-cleanup/|/sansheng-disk-cleanup/"
     r"|/producers\.json$|/build/|/dist/|/\.local/|/_upgrade/"
 )
+# 代码/配置才算工具状态消费者；普通评测/转写/产出类 *.json（如 asr.json、result.json）里记录的临时路径不算依赖。
+TOOL_CODE_EXTS = (".py", ".mjs", ".cjs", ".js", ".ts", ".ps1", ".psm1", ".sh", ".toml", ".yaml", ".yml")
+TOOL_CONFIG_JSON_RX = re.compile(
+    r"(?:^|/)(?:package|tsconfig(?:\.[^/]+)?|.*config.*|.*settings.*|.*manifest.*"
+    r"|mcp[^/]*|tasks|launch|composer|project|deno|bunfig|workspace[^/]*"
+    r"|\.?claude[^/]*|codex[^/]*|cursor[^/]*)\.json$",
+    re.I,
+)
+
+
+def is_tool_state_consumer(path):
+    """判定命中可再生缓存路径的文件是否属于真实代码/配置消费者（排除历史记录与普通数据产出 JSON）。"""
+    if not path:
+        return False
+    if TOOL_REF_SKIP_RX.search(path) or HISTORY_REF_RX.search(path):
+        return False
+    low = path.lower()
+    if low.endswith(".json"):
+        return bool(TOOL_CONFIG_JSON_RX.search(path))
+    return low.endswith(TOOL_CODE_EXTS)
 
 
 def tool_state_refs(paths, repo=None, timeout=180):
-    """可再生缓存被项目代码或回执按路径引用时，它是工具状态，不是缓存（例：`Path.home()/'.npm/_npx'` 按哈希
-    找固定版本的渲染引擎，删了 npx 会重装成新版本，逐字节复核的门禁全部失败）。在工作区 Git 已跟踪的脚本与 .json
-    里搜家目录相对路径（同时覆盖 ~/ 写法和绝对路径），归档与清理报告不算。返回 {path: [文件…]}；git 出错返回 None。"""
+    """可再生缓存被项目代码或活跃配置按路径引用时，它是工具状态，不是缓存（例：`Path.home()/'.npm/_npx'` 按哈希
+    找固定版本的渲染引擎，删了 npx 会重装成新版本，逐字节复核的门禁全部失败）。在工作区 Git 已跟踪的脚本与配置
+    里搜家目录相对路径（同时覆盖 ~/ 写法和绝对路径），归档、清理报告与普通数据产出 JSON 不算。返回 {path: [文件…]}；git 出错返回 None。"""
     repo = repo or COWORK
     pats = {}
     for p in paths:
@@ -1277,7 +1298,7 @@ def tool_state_refs(paths, repo=None, timeout=180):
     for line in out.splitlines():
         f, _, m = line.partition("\0")
         ab = os.path.join(repo, f)
-        if TOOL_REF_SKIP_RX.search(ab):
+        if not is_tool_state_consumer(ab):
             continue
         for p in pats.get(m.split("\0")[-1], []):
             hits.setdefault(p, [])
@@ -1338,6 +1359,9 @@ def tier1(ctx):
             it["reason"] = ("有 %d 个打开文件（在用）" % it["open"]) if it["open"] else ("%g 小时内有写入（在用）" % it["quiet_hours"]) if it["recent"] else "逐份判断"
             is_program = any(k.lower() in os.path.basename(it["path"]).lower() for k in PROGRAM_NOT_CACHE)
             ok, held = ([], []) if is_program else split_children(ctx, it, it["quiet_hours"], min_b, starts)
+            if it["path"] == CHROME_CLONE_ROOT:
+                ctx.chrome_clone_idle = [o["path"] for o in ok]
+                ctx.chrome_clone_held = [h["path"] for h in held]
             if ok:
                 it["split"] = {"freed_children": len(ok), "held_children": len(held), "held_bytes": sum(h["bytes"] for h in held)}
                 it["reason"] += "；已拆到子项：%d 个闲置子项进第 1 档，%d 个在用子项保留" % (len(ok), len(held))
@@ -1540,7 +1564,12 @@ TIER3_GLOBS = [
     ("Antigravity 会话", HOME + "/.gemini/antigravity-cli/*", "conversations / brain 按需纳入本轮清理，先核查未归档素材"),
     ("Grok 会话", HOME + "/.grok/sessions/*", "工作目录已删的优先，可用 grok sessions delete"),
     ("HF 模型", HOME + "/.cache/huggingface/hub/models--*", "逐模型查引用；删后重下"),
-    ("Ollama 模型", HOME + "/.ollama/models", "按模型问"),
+    ("Ollama 模型", HOME + "/.ollama/models", "按模型问（可用 ollama list / ollama rm）"),
+    ("LM Studio 模型", HOME + "/.lmstudio/models", "逐模型查引用；删后重下"),
+    ("LM Studio 模型", HOME + "/.cache/lm-studio/models", "逐模型查引用；删后重下"),
+    ("Whisper 本地模型", HOME + "/.cache/whisper", "旧权重可删，下次自动重下"),
+    ("PyTorch 缓存模型", HOME + "/.cache/torch/hub", "PyTorch Hub 权重缓存，删后重下"),
+    ("ModelScope 模型", HOME + "/.cache/modelscope/hub", "逐模型查引用；删后重下"),
     ("Android 镜像", HOME + "/Library/Android/sdk/system-images/*", "确认无 AVD 引用后用 sdkmanager --uninstall 卸载"),
     ("Docker 数据", HOME + "/Library/Containers/com.docker.docker/Data", "docker system df"),
     *[("清理存档（同盘）", g, "同盘存档抵消回收：建议搬到外接盘后再删本机副本") for g in _under_work(LOCAL["same_disk_archive_globs"])],
@@ -1687,28 +1716,626 @@ def active_android_system_images(home=None):
     return refs
 
 
+def hf_hub_summary(hub_root=None):
+    """盘点 HuggingFace hub/ 下各 models--* 的真实占用（解析指向 hub/blobs/ 的共享权重软链，按设备+inode 去重），
+    同时统计每个模型下的未下完 .incomplete 残片与 hub/blobs/ 中无任何模型引用的孤立权重。"""
+    hub_root = os.path.expanduser(hub_root or os.path.join(HOME, ".cache", "huggingface", "hub"))
+    res = {"hub_root": hub_root, "models": {}, "shared_blobs_total": 0, "orphan_blobs_bytes": 0, "orphan_blobs_count": 0}
+    if not os.path.isdir(hub_root):
+        return res
+    real_hub = os.path.realpath(hub_root)
+    real_blobs = os.path.join(real_hub, "blobs")
+    global_ref_blobs = set()
+    for p in sorted(glob.glob(os.path.join(hub_root, "models--*"))):
+        if not os.path.isdir(p) or os.path.islink(p):
+            continue
+        seen_ino = set()
+        local_b = shared_b = incomplete_b = 0
+        shared_files = set()
+        for root, _, files in os.walk(p, followlinks=False):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                try:
+                    if os.path.islink(fp):
+                        tgt = os.path.realpath(fp)
+                        if not (tgt == real_hub or tgt.startswith(real_hub + "/")) or not os.path.isfile(tgt):
+                            continue
+                        st = os.stat(tgt)
+                        key = (st.st_dev, st.st_ino)
+                        sz = (st.st_blocks * 512) or st.st_size
+                        in_shared = tgt.startswith(real_blobs + "/")
+                        if in_shared:
+                            global_ref_blobs.add(tgt)
+                            shared_files.add(tgt)
+                        if key in seen_ino:
+                            continue
+                        seen_ino.add(key)
+                        if in_shared:
+                            shared_b += sz
+                        else:
+                            local_b += sz
+                    else:
+                        st = os.lstat(fp)
+                        if not os.path.isfile(fp):
+                            continue
+                        key = (st.st_dev, st.st_ino)
+                        if key in seen_ino:
+                            continue
+                        seen_ino.add(key)
+                        sz = (st.st_blocks * 512) or st.st_size
+                        local_b += sz
+                        if fn.endswith(".incomplete"):
+                            incomplete_b += sz
+                except OSError:
+                    continue
+        res["models"][p] = {
+            "total_bytes": local_b + shared_b,
+            "local_bytes": local_b,
+            "shared_blob_bytes": shared_b,
+            "shared_blob_count": len(shared_files),
+            "incomplete_bytes": incomplete_b,
+        }
+    if os.path.isdir(real_blobs):
+        seen_blob_ino = set()
+        for root, _, files in os.walk(real_blobs, followlinks=False):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                if os.path.islink(fp):
+                    continue
+                try:
+                    st = os.lstat(fp)
+                    if not os.path.isfile(fp):
+                        continue
+                    key = (st.st_dev, st.st_ino)
+                    if key in seen_blob_ino:
+                        continue
+                    seen_blob_ino.add(key)
+                    sz = (st.st_blocks * 512) or st.st_size
+                    res["shared_blobs_total"] += sz
+                    if os.path.realpath(fp) not in global_ref_blobs:
+                        res["orphan_blobs_bytes"] += sz
+                        res["orphan_blobs_count"] += 1
+                except OSError:
+                    continue
+    return res
+
+
+def _first_phys_offset(path):
+    """取文件开头物理块偏移（macOS APFS F_LOG2PHYS_EXT）；非 APFS 或失败返回 None。"""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+    try:
+        res = fcntl.fcntl(fd, 65, struct.pack("=Iqq", 0, 4096, 0))
+        off = struct.unpack("=Iqq", res[:struct.calcsize("=Iqq")])[2]
+        return off if off > 0 else None
+    except (OSError, struct.error):
+        return None
+    finally:
+        os.close(fd)
+
+
+def chrome_clone_physical_summary(idle_dirs, held_dirs=(), app_path="/Applications/Google Chrome.app", offset_fn=None):
+    """估算 Chrome 启动克隆残留的真实物理占用：排除与安装版 Chrome 及在用克隆共享的 APFS 物理块，
+    并对多份闲置克隆间共享的块去重。返回名义体积、删闲置项预计独享释放、以及全部克隆相对 App 的独享体积。"""
+    idle_dirs = [d for d in (idle_dirs or ()) if d and os.path.isdir(d)]
+    held_dirs = [d for d in (held_dirs or ()) if d and os.path.isdir(d)]
+    out = {
+        "idle_count": len(idle_dirs),
+        "held_count": len(held_dirs),
+        "nominal_idle_bytes": 0,
+        "nominal_held_bytes": 0,
+        "unique_idle_bytes": 0,
+        "unique_vs_app_bytes": 0,
+        "shared_idle_bytes": 0,
+        "probe_ok": True,
+    }
+    if not idle_dirs and not held_dirs:
+        return out
+    off_of = offset_fn or _first_phys_offset
+
+    def _collect_offsets(dirs):
+        offs = set()
+        nominal = 0
+        probed = mapped = 0
+        for d in dirs:
+            if not d or not os.path.isdir(d):
+                continue
+            for root, _, files in os.walk(d, followlinks=False):
+                for fn in files:
+                    fp = os.path.join(root, fn)
+                    if os.path.islink(fp):
+                        continue
+                    try:
+                        st = os.lstat(fp)
+                        if not os.path.isfile(fp):
+                            continue
+                        b = st.st_blocks * 512
+                        nominal += b
+                        if b <= 0:
+                            continue
+                        probed += 1
+                        o = off_of(fp)
+                        if o:
+                            mapped += 1
+                            offs.add(o)
+                    except OSError:
+                        continue
+        return offs, nominal, probed, mapped
+
+    app_offs, _, app_probed, app_mapped = _collect_offsets([app_path] if app_path and os.path.isdir(app_path) else [])
+    held_offs = set()
+    held_unique_vs_app = 0
+    probed_total = app_probed
+    mapped_total = app_mapped
+    for d in held_dirs:
+        for root, _, files in os.walk(d, followlinks=False):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                if os.path.islink(fp):
+                    continue
+                try:
+                    st = os.lstat(fp)
+                    if not os.path.isfile(fp):
+                        continue
+                    b = st.st_blocks * 512
+                    out["nominal_held_bytes"] += b
+                    if b <= 0:
+                        continue
+                    probed_total += 1
+                    o = off_of(fp)
+                    if o:
+                        mapped_total += 1
+                        if o not in app_offs and o not in held_offs:
+                            held_unique_vs_app += b
+                        held_offs.add(o)
+                except OSError:
+                    continue
+
+    active_offs = app_offs | held_offs
+    seen_idle_offs = set()
+    idle_unique = 0
+    idle_unmapped = 0
+    for d in idle_dirs:
+        for root, _, files in os.walk(d, followlinks=False):
+            for fn in files:
+                fp = os.path.join(root, fn)
+                if os.path.islink(fp):
+                    continue
+                try:
+                    st = os.lstat(fp)
+                    if not os.path.isfile(fp):
+                        continue
+                    b = st.st_blocks * 512
+                    out["nominal_idle_bytes"] += b
+                    if b <= 0:
+                        continue
+                    probed_total += 1
+                    o = off_of(fp)
+                    if not o:
+                        idle_unmapped += b
+                        continue
+                    mapped_total += 1
+                    if o in active_offs or o in seen_idle_offs:
+                        continue
+                    seen_idle_offs.add(o)
+                    idle_unique += b
+                except OSError:
+                    continue
+
+    if probed_total > 0 and mapped_total == 0:
+        out["probe_ok"] = False
+        out["unique_idle_bytes"] = out["nominal_idle_bytes"]
+        out["unique_vs_app_bytes"] = out["nominal_idle_bytes"] + out["nominal_held_bytes"]
+        return out
+    out["unique_idle_bytes"] = idle_unique + idle_unmapped
+    out["shared_idle_bytes"] = max(0, out["nominal_idle_bytes"] - out["unique_idle_bytes"])
+    out["unique_vs_app_bytes"] = held_unique_vs_app + out["unique_idle_bytes"]
+    return out
+
+
+def apfs_purgeable_bytes(path="/System/Volumes/Data"):
+    """纯标准库 ctypes 查 macOS 卷 Purgeable（可清除空间）= ImportantUsage可用 − 普通可用。非 macOS 或失败返回 None。"""
+    if sys.platform != "darwin" or not os.path.exists(path):
+        return None
+    try:
+        cf = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation")
+        cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        cf.CFURLCreateFromFileSystemRepresentation.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_bool]
+        cf.CFURLCreateFromFileSystemRepresentation.restype = ctypes.c_void_p
+        cf.CFURLCopyResourcePropertyForKey.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_void_p), ctypes.POINTER(ctypes.c_void_p)]
+        cf.CFURLCopyResourcePropertyForKey.restype = ctypes.c_bool
+        cf.CFNumberGetValue.argtypes = [ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p]
+        cf.CFNumberGetValue.restype = ctypes.c_bool
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+        bpath = path.encode("utf-8")
+        url = cf.CFURLCreateFromFileSystemRepresentation(None, bpath, len(bpath), True)
+        if not url:
+            return None
+        try:
+            def _prop(key_name):
+                key = cf.CFStringCreateWithCString(None, key_name.encode("utf-8"), 0x08000100)
+                if not key:
+                    return None
+                try:
+                    val = ctypes.c_void_p()
+                    err = ctypes.c_void_p()
+                    ok = cf.CFURLCopyResourcePropertyForKey(url, key, ctypes.byref(val), ctypes.byref(err))
+                    if err.value:
+                        cf.CFRelease(err)
+                    if not ok or not val.value:
+                        return None
+                    try:
+                        out = ctypes.c_int64()
+                        return out.value if cf.CFNumberGetValue(val, 4, ctypes.byref(out)) else None
+                    finally:
+                        cf.CFRelease(val)
+                finally:
+                    cf.CFRelease(key)
+            avail = _prop("NSURLVolumeAvailableCapacityKey")
+            imp = _prop("NSURLVolumeAvailableCapacityForImportantUsageKey")
+            if avail is None or imp is None:
+                return None
+            return max(0, imp - avail)
+        finally:
+            cf.CFRelease(url)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def parse_local_snapshots(text):
+    """解析 tmutil listlocalsnapshots 输出，返回去重排序后的快照标识列表。"""
+    out = []
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if s.startswith("com.apple.") and s not in out:
+            out.append(s)
+    return out
+
+
+def local_snapshots():
+    """只读检查 / 与 /System/Volumes/Data 的 APFS 本地快照（不执行 sudo）。"""
+    found = []
+    checked = False
+    for mount in ("/", "/System/Volumes/Data"):
+        if not os.path.exists(mount):
+            continue
+        rc, out, _ = run(["/usr/bin/tmutil", "listlocalsnapshots", mount], timeout=10)
+        if rc == 0:
+            checked = True
+            for s in parse_local_snapshots(out):
+                if s not in found:
+                    found.append(s)
+    return {"checked": checked, "count": len(found), "snapshots": found}
+
+
+SPOTLIGHT_INDEX_ERR_RX = re.compile(
+    r"corrupt|merging failed|outermerge|ivfvectorindex|repair|rebuild|damaged|fatal|fault|store.*fail", re.I
+)
+SPOTLIGHT_BENIGN_RX = re.compile(r"No such file or directory|sandbox_extension_issue_file", re.I)
+
+
+def parse_spotlight_log(text):
+    """区分 Spotlight 近 30 分钟日志里的真实索引/合并错误与普通的临时文件消失噪音。"""
+    total = index_errs = benign = 0
+    samples = []
+    for ln in (text or "").splitlines():
+        if not re.match(r"^\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2}", ln):
+            continue
+        total += 1
+        if SPOTLIGHT_BENIGN_RX.search(ln):
+            benign += 1
+            continue
+        if SPOTLIGHT_INDEX_ERR_RX.search(ln):
+            index_errs += 1
+            if len(samples) < 5:
+                samples.append(ln.strip()[:180])
+    return {"total_errors": total, "index_errors": index_errs, "benign_missing": benign, "samples": samples}
+
+
+def spotlight_health(data_root="/System/Volumes/Data", home=None):
+    """免 sudo 只读检查 Spotlight 状态、守护进程 CPU/内存、近 30 分钟错误日志及用户 CoreSpotlight 占用。"""
+    home = home or HOME
+    res = {"enabled": None, "status_text": "", "daemons": [], "max_cpu": 0.0, "log": None, "user_corespotlight_bytes": 0, "warning": None}
+    rc, out, err = run(["/usr/bin/mdutil", "-s", "-v", data_root if os.path.exists(data_root) else "/"], timeout=10)
+    if rc == 0:
+        res["status_text"] = " ".join(l.strip() for l in out.splitlines() if l.strip())[:200]
+        res["enabled"] = "Indexing enabled" in out
+    elif err:
+        res["status_text"] = err.strip()[:120]
+    rc_ps, out_ps, _ = run(["ps", "-axo", "pid=,pcpu=,rss=,comm="], timeout=10)
+    if rc_ps == 0:
+        for ln in out_ps.splitlines():
+            parts = ln.strip().split(None, 3)
+            if len(parts) < 4:
+                continue
+            pid, cpu, rss, comm = parts
+            base = os.path.basename(comm)
+            if base in ("mds", "mds_stores", "corespotlightd"):
+                try:
+                    cval = float(cpu)
+                    rss_b = int(rss) * 1024
+                except ValueError:
+                    continue
+                res["daemons"].append({"name": base, "pid": int(pid), "cpu": cval, "rss_bytes": rss_b})
+                if cval > res["max_cpu"]:
+                    res["max_cpu"] = cval
+    rc_log, out_log, _ = run([
+        "/usr/bin/log", "show", "--last", "30m",
+        "--predicate", '(process == "mds" OR process == "mds_stores") AND (messageType == error OR messageType == fault)',
+        "--style", "compact",
+    ], timeout=12)
+    if rc_log == 0:
+        res["log"] = parse_spotlight_log(out_log)
+    cs = os.path.join(home, "Library", "Metadata", "CoreSpotlight")
+    if os.path.isdir(cs):
+        rc_du, out_du, _ = run(["/usr/bin/du", "-xsk", cs], timeout=15)
+        if rc_du == 0 and out_du.split():
+            try:
+                res["user_corespotlight_bytes"] = int(out_du.split()[0]) * 1024
+            except ValueError:
+                pass
+    warns = []
+    if res["max_cpu"] >= 80.0:
+        warns.append("mds/mds_stores CPU 偏高（%.0f%%）" % res["max_cpu"])
+    if res["log"] and res["log"]["index_errors"] >= 10:
+        warns.append("近 30 分钟出现 %d 条索引/合并错误" % res["log"]["index_errors"])
+    if res["user_corespotlight_bytes"] >= 5 * GB:
+        warns.append("用户 CoreSpotlight 占 %s" % human(res["user_corespotlight_bytes"]))
+    if warns:
+        res["warning"] = "；".join(warns)
+    return res
+
+
+def fseventsd_stat(data_root="/System/Volumes/Data"):
+    """免 sudo 检查数据卷 .fseventsd 目录元数据（st_nlink 接近 65535 说明事件日志文件已触顶）。"""
+    p = os.path.join(data_root, ".fseventsd")
+    try:
+        st = os.lstat(p)
+    except OSError:
+        return None
+    warn = None
+    if st.st_nlink >= 60000:
+        warn = ".fseventsd 目录项数 %d（接近 65535 上限，目录元数据 %s），高频读写场景下建议用下方只读 sudo du 核对真实占用" % (
+            st.st_nlink, human(st.st_size))
+    return {"path": p, "nlink": st.st_nlink, "dir_meta_bytes": st.st_size, "warning": warn}
+
+
+def parse_lsof_unlinked(text, min_bytes=50 * 1024 * 1024):
+    """解析 `lsof -nP -w +L1 -Fpctsin` 输出：按 inode+路径去重，返回 ≥ min_bytes 的已删未释放幽灵文件。"""
+    entries = {}
+    pid = cmd = ftype = name = ino = None
+    size = 0
+
+    def _flush():
+        if ftype != "REG" or not size or size < min_bytes or not name:
+            return
+        key = (ino or "", name)
+        cur = entries.get(key)
+        if cur is None:
+            entries[key] = {"path": name, "bytes": size, "holders": [{"pid": pid, "cmd": cmd}] if pid else []}
+        elif pid and not any(h["pid"] == pid for h in cur["holders"]):
+            cur["holders"].append({"pid": pid, "cmd": cmd})
+
+    for ln in (text or "").splitlines():
+        if not ln:
+            continue
+        tag, val = ln[0], ln[1:]
+        if tag == "p":
+            _flush(); ftype = name = ino = None; size = 0
+            pid, cmd = val, ""
+        elif tag == "c":
+            cmd = val
+        elif tag == "f":
+            _flush(); ftype = name = ino = None; size = 0
+        elif tag == "t":
+            ftype = val
+        elif tag == "s":
+            try:
+                size = int(val)
+            except ValueError:
+                size = 0
+        elif tag == "i":
+            ino = val
+        elif tag == "n":
+            name = val
+    _flush()
+    rows = sorted(entries.values(), key=lambda x: -x["bytes"])
+    return {"count": len(rows), "total_bytes": sum(r["bytes"] for r in rows), "top": rows[:10]}
+
+
+def unlinked_open_files(min_mb=50):
+    """免 sudo 检查已删除但仍被进程打开占空间的幽灵大文件（lsof +L1）。"""
+    rc, out, _ = run(["lsof", "-nP", "-w", "+L1", "-Fpctsin"], timeout=20)
+    if rc not in (0, 1):
+        return {"checked": False, "count": 0, "total_bytes": 0, "top": []}
+    res = parse_lsof_unlinked(out, min_bytes=int(min_mb * 1024 * 1024))
+    res["checked"] = True
+    return res
+
+
+SUDO_HIDDEN_DU_CMD = (
+    "sudo /usr/bin/du -xsh "
+    "/System/Volumes/Data/.Spotlight-V100 "
+    "/System/Volumes/Data/.fseventsd "
+    "/System/Volumes/Data/.DocumentRevisions-V100 "
+    "/private/var/db/AppleIntelligencePlatform "
+    "/private/var/db/modelmanagerd "
+    "/private/var/folders/zz"
+)
+
+
+def volume_audit(ctx, df, chrome_summary=None, dups=None, data_root="/System/Volumes/Data"):
+    """免 sudo 整卷对账与系统隐患自检：比较 /bin/df 数据卷已用空间与顶层可见占用，并核查 Purgeable、快照、Spotlight、.fseventsd 与幽灵大文件。"""
+    t = time.monotonic()
+    root = data_root if os.path.isdir(data_root) else "/"
+    real_home = os.path.realpath(HOME)
+
+    # 1. 复用 breadth_first 已测出的家目录一级子项 + 补统计家目录顶层散文件
+    home_bytes = 0
+    try:
+        with os.scandir(HOME) as it:
+            for e in it:
+                if e.is_symlink():
+                    continue
+                if e.is_dir(follow_symlinks=False):
+                    b = ctx.sizes.get(e.path)
+                    if b:
+                        home_bytes += b
+                elif e.is_file(follow_symlinks=False):
+                    try:
+                        home_bytes += e.stat(follow_symlinks=False).st_blocks * 512
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+    dup_shared = (dups or {}).get("shared_bytes") or 0
+    home_effective = max(0, home_bytes - dup_shared)
+
+    # 2. 其余非家目录顶层位置并行 /usr/bin/du -xsk（避开重复计量家目录、$TMPDIR 与 Chrome 克隆）
+    tmp_clean = TMP.rstrip("/")
+    vf_user = os.path.dirname(tmp_clean)
+    extra_targets = []
+    for label, p in (
+        ("/Applications", os.path.join(root, "Applications")),
+        ("/System/Library (Data)", os.path.join(root, "System", "Library")),
+        ("/opt", os.path.join(root, "opt")),
+        ("/Library", os.path.join(root, "Library")),
+        ("/usr (Data)", os.path.join(root, "usr")),
+        ("/MobileSoftwareUpdate", os.path.join(root, "MobileSoftwareUpdate")),
+        ("/private/var/db", "/private/var/db"),
+        ("/private/var/vm", "/private/var/vm"),
+        ("/private/var/log", "/private/var/log"),
+        ("/private/var/protected", "/private/var/protected"),
+        ("/private/tmp", "/private/tmp"),
+        ("/private/var/folders (用户缓存 C/0)", os.path.join(vf_user, "C")),
+        ("/private/var/folders (用户缓存 C/0)", os.path.join(vf_user, "0")),
+    ):
+        if os.path.isdir(p) and not os.path.islink(p):
+            extra_targets.append((label, p))
+    users_dir = os.path.join(root, "Users")
+    real_users = os.path.realpath(users_dir) if os.path.isdir(users_dir) else None
+    if real_users and real_home.startswith(real_users + "/"):
+        try:
+            for n in sorted(os.listdir(users_dir)):
+                up = os.path.join(users_dir, n)
+                if os.path.isdir(up) and not os.path.islink(up) and os.path.realpath(up) != real_home:
+                    extra_targets.append(("/Users (其他用户)", up))
+        except OSError:
+            pass
+
+    def _du_one(item):
+        label, p = item
+        rc, out, _ = run(["/usr/bin/du", "-xsk", p], timeout=30)
+        b = 0
+        if out.split():
+            try:
+                b = int(out.split()[0]) * 1024
+            except ValueError:
+                b = 0
+        return label, p, b, rc == 124
+
+    grouped = collections.OrderedDict()
+    grouped["~（当前用户家目录）"] = home_effective
+    tmp_bytes = ctx.sizes.get(tmp_clean) or 0
+    grouped["$TMPDIR（用户临时目录）"] = tmp_bytes
+    if chrome_summary and (chrome_summary.get("idle_count") or chrome_summary.get("held_count")):
+        chrome_phys = chrome_summary["unique_vs_app_bytes"] if chrome_summary.get("probe_ok") else (
+            chrome_summary["nominal_idle_bytes"] + chrome_summary["nominal_held_bytes"])
+        grouped["Chrome 启动克隆（相对 App 独享）"] = chrome_phys
+
+    timeouts = []
+    with ThreadPoolExecutor(min(8, ctx.args.workers)) as ex:
+        du_fut = [ex.submit(_du_one, item) for item in extra_targets]
+        snap_fut = ex.submit(local_snapshots)
+        spot_fut = ex.submit(spotlight_health, root, HOME)
+        unlinked_fut = ex.submit(unlinked_open_files)
+        purgeable = apfs_purgeable_bytes(root)
+        fsev = fseventsd_stat(root)
+        for fut in du_fut:
+            label, p, b, to = fut.result()
+            grouped[label] = grouped.get(label, 0) + b
+            if to:
+                timeouts.append(p)
+        snaps = snap_fut.result()
+        spot = spot_fut.result()
+        unlinked = unlinked_fut.result()
+
+    visible_total = sum(grouped.values())
+    df_used = (df or {}).get("used") or 0
+    unaccounted = df_used - visible_total
+    gap_after_purgeable = (unaccounted - purgeable) if purgeable is not None else unaccounted
+    need_sudo_hint = (
+        gap_after_purgeable >= 10 * GB
+        or bool(spot.get("warning"))
+        or bool((fsev or {}).get("warning"))
+    )
+    breakdown = [{"label": k, "bytes": v} for k, v in grouped.items() if v > 0]
+    breakdown.sort(key=lambda x: -x["bytes"])
+    ctx.mark("volume_audit", t)
+    return {
+        "data_root": root,
+        "df_used_bytes": df_used,
+        "visible_bytes": visible_total,
+        "home_nominal_bytes": home_bytes,
+        "home_dup_shared_deducted": dup_shared,
+        "unaccounted_bytes": unaccounted,
+        "purgeable_bytes": purgeable,
+        "gap_after_purgeable_bytes": gap_after_purgeable,
+        "breakdown": breakdown,
+        "timeouts": timeouts,
+        "local_snapshots": snaps,
+        "spotlight": spot,
+        "fseventsd": fsev,
+        "unlinked_open": unlinked,
+        "need_sudo_hint": need_sudo_hint,
+        "sudo_du_command": SUDO_HIDDEN_DU_CMD if need_sudo_hint else None,
+    }
+
+
 def tier3(ctx, claimed):
     out = []
     android_active = active_android_system_images(HOME)
+    hf_sum = hf_hub_summary(os.path.join(HOME, ".cache", "huggingface", "hub"))
     for cat, g, note in TIER3_GLOBS:
+        if HOME != _INIT_HOME and g.startswith(_INIT_HOME + "/"):
+            g = HOME + g[len(_INIT_HOME):]
         for p in sorted(glob.glob(g)):
             if not os.path.isdir(p) or any(p == c or p.startswith(c + "/") or c.startswith(p + "/") for c in claimed):
                 continue
-            b = ctx.sizes.get(p)
-            if b is None:
-                b = ctx.size(p)
+            item_note = note
+            if cat == "HF 模型" and p in hf_sum["models"]:
+                info = hf_sum["models"][p]
+                b = info["total_bytes"]
+                extras = []
+                if info["shared_blob_bytes"] > 0:
+                    extras.append("含 hub/blobs 共享权重 %s，删除需一并清对应 blob" % human(info["shared_blob_bytes"]))
+                if info["incomplete_bytes"] > 0:
+                    extras.append("含未下完残片 .incomplete %s" % human(info["incomplete_bytes"]))
+                if extras:
+                    item_note += "（" + "；".join(extras) + "）"
+            else:
+                b = ctx.sizes.get(p)
+                if b is None:
+                    b = ctx.size(p)
             if (b or 0) >= ctx.args.min_gb * GB:
                 kh = ctx.keep_reason(p)
                 if not kh and cat == "Android 镜像" and os.path.normpath(p) in android_active:
                     kh = "AVD 正在引用该系统镜像（在用）"
-                out.append({"category": cat, "path": p, "bytes": b, "note": note,
+                out.append({"category": cat, "path": p, "bytes": b, "note": item_note,
                             "keep_hint": kh})
-    hb = HOME + "/.cache/huggingface/hub/blobs"
-    if os.path.isdir(hb):
-        b = ctx.sizes.get(hb) or ctx.size(hb)
-        for x in out:
-            if x["category"] == "HF 模型":
-                x["note"] += "（另有共享 blobs %s，已计入模型，不重复列）" % human(b); break
+    hb = os.path.join(HOME, ".cache", "huggingface", "hub", "blobs")
+    if os.path.isdir(hb) and hf_sum["orphan_blobs_bytes"] >= ctx.args.min_gb * GB:
+        out.append({
+            "category": "HF 孤立共享权重",
+            "path": hb,
+            "bytes": hf_sum["orphan_blobs_bytes"],
+            "note": "hub/blobs 中未被任何 models--* 软链引用的孤立权重（%d 个文件，共享总池 %s）；确认无外部引用后可清" % (
+                hf_sum["orphan_blobs_count"], human(hf_sum["shared_blobs_total"])),
+            "keep_hint": ctx.keep_reason(hb),
+        })
     # 程序本体参考：/opt/homebrew（不在家目录，du 不覆盖，以前漏列）
     if os.path.isdir("/opt/homebrew"):
         out.append({"category": "程序本体（非缓存）", "path": "/opt/homebrew", "bytes": ctx.size("/opt/homebrew"),
@@ -1960,7 +2587,8 @@ def df_note(df):
 def phases_text(ph):
     names = {"lsof": "lsof", "du_breadth": "并行 du", "tier1_checks": "第1档核对", "worktrees": "工作树",
              "video_products": "成品目录拆分", "worktree_breakdown": "worktree 拆解", "rendering": "在渲染探测", "archives": "存档核对",
-             "stale_subtasks": "旧子任务", "dups": "重复副本", "archive_index": "存档定位索引"}
+             "stale_subtasks": "旧子任务", "dups": "重复副本", "archive_index": "存档定位索引",
+             "chrome_clones": "Chrome 克隆物理去重", "volume_audit": "整卷对账"}
     return "、".join("%s %ss" % (names.get(k, k), v) for k, v in ph.items())
 
 
@@ -2038,6 +2666,7 @@ def main():
     ap.add_argument("--no-wt-breakdown", action="store_true", help="跳过最大 worktree 拆解")
     ap.add_argument("--stale-days", type=int, default=7, help="活跃工作树里多少天无写入的子任务算“停写的旧子任务”")
     ap.add_argument("--no-dups", action="store_true", help="跳过重复副本扫描")
+    ap.add_argument("--no-volume-audit", action="store_true", help="跳过整卷对账与系统隐患自检（Spotlight/Purgeable/快照/幽灵文件）")
     ap.add_argument("--archive-deep", action="store_true", help="同盘存档 tgz 逐文件对比原路径（解压流，慢；结果缓存在 $TMPDIR）")
     ap.add_argument("--update-latest", help="显式给出 latest-triage.json 链接路径时，指向本次 --out/triage.json（唯一的写操作，默认不写）")
     ap.add_argument("--production-manifest", action="append", default=[], help="项目生产交付清单，可重复")
@@ -2095,6 +2724,13 @@ def main():
     t = time.monotonic(); ag_sessions = agent_sessions(HOME, running_apps(), size_fn=ctx.size); ctx.mark("agent_sessions", t)
     t = time.monotonic(); arch = archive_check(deep=args.archive_deep); ctx.mark("archives", t)
     t = time.monotonic(); dups = None if args.no_dups else dup_scan(ctx); ctx.mark("dups", t)
+    t = time.monotonic()
+    cc_idle = [x["path"] for x in t1 if x.get("parent") == CHROME_CLONE_ROOT]
+    cc_held = getattr(ctx, "chrome_clone_held", [])
+    chrome_sum = chrome_clone_physical_summary(cc_idle, cc_held) if (cc_idle or cc_held) else None
+    if chrome_sum:
+        ctx.mark("chrome_clones", t)
+    va = None if args.no_volume_audit else volume_audit(ctx, df, chrome_summary=chrome_sum, dups=dups)
     # 第三轮根因 8：扫描期间出现又消失的临时目录（如 App 内容更新快照 7.2G）不能当“新增大目录”或“未归类”
     vanished = []
     if gr:
@@ -2123,7 +2759,8 @@ def main():
            "df_end": df_end, "rendering": ctx.rendering, "rendering_unchecked": list(RENDERING_UNCHECKED), "archives": arch, "backup_failures": _BACKUP.get("fails"),
            "cleanup_log": CLEANUP_LOG if CLEANUP_LOG and os.path.isfile(CLEANUP_LOG) else None,
            "quarantine_summary": qsum, "cold_ledger_summary": csum,
-           "production_handoffs": handoffs, "agent_sessions": ag_sessions, "tier1": t1, "tier1_wait_app": t1_wait, "tier2": t2, "tier2_prune": prune, "tier3": t3, "tier3_protected_ref": t3_ref, "protected_production": protected_production, "referenced_ask": referenced_ask,
+           "production_handoffs": handoffs, "agent_sessions": ag_sessions, "chrome_clone_summary": chrome_sum, "volume_audit": va,
+           "tier1": t1, "tier1_wait_app": t1_wait, "tier2": t2, "tier2_prune": prune, "tier3": t3, "tier3_protected_ref": t3_ref, "protected_production": protected_production, "referenced_ask": referenced_ask,
            "keep": keep_all, "flow_artifacts": [x["path"] for x in flows], "growth": gr, "unclassified": un,
            "video_products": vp, "worktree_breakdown": wb, "duplicates": dups, "vanished_during_scan": sorted(set(vanished)),
            "new_dirs": nd, "coverage": {"denied_count": len(ctx.denied), "denied_samples": ctx.denied[:15], "denied_top": dtop,
@@ -2140,8 +2777,10 @@ def main():
         os.replace(tmp, lk)
         print("latest 链接 → %s" % os.readlink(lk))
     s = lambda xs: sum((x.get("bytes") or 0) for x in xs)
+    t1_eff = tier1_effective_bytes(t1, chrome_sum)
+    t1_txt = ("%s（名义 %s）" % (human(t1_eff), human(s(t1)))) if (chrome_sum and chrome_sum.get("shared_idle_bytes")) else human(s(t1))
     print("耗时 %ss；第1档 %s（%d 项，另 %d 项待 App 退出）；第2档 %s（%d 项）；AI 会话 %s（%d 项）；第3档 %s；保留 %d 项" % (
-        elapsed, human(s(t1)), len(t1), len(t1_wait), human(s(t2)), len(t2), human(s(ag_sessions)), len(ag_sessions), human(s(t3)), len(keep_all)))
+        elapsed, t1_txt, len(t1), len(t1_wait), human(s(t2)), len(t2), human(s(ag_sessions)), len(ag_sessions), human(s(t3)), len(keep_all)))
     print("下一步：阅读报告并按需深查后，向用户汇报方案；获本轮确认后经 scripts/quick_act.py plan → run 安全执行。")
 
 
@@ -2177,11 +2816,84 @@ def render_dups(dp):
     return L
 
 
+def tier1_effective_bytes(t1, chrome_summary=None):
+    """计算第 1 档预计真实释放体积：Chrome 克隆残留按 APFS 物理块去重后的独享体积计，其余按 du 体积计。"""
+    if not chrome_summary or not chrome_summary.get("probe_ok") or not chrome_summary.get("idle_count"):
+        return sum((x.get("bytes") or 0) for x in t1)
+    non_chrome = sum((x.get("bytes") or 0) for x in t1 if x.get("parent") != CHROME_CLONE_ROOT)
+    return non_chrome + (chrome_summary.get("unique_idle_bytes") or 0)
+
+
+def render_volume_audit(va):
+    """渲染免 sudo 整卷对账与系统隐患自检一节。"""
+    if not va:
+        return []
+    df_u = va.get("df_used_bytes") or 0
+    vis = va.get("visible_bytes") or 0
+    unacc = va.get("unaccounted_bytes") or 0
+    purg = va.get("purgeable_bytes")
+    gap = va.get("gap_after_purgeable_bytes")
+    L = ["", "## 整卷对账与系统隐患自检（免 sudo 只读）", ""]
+    gap_str = "%s%s" % ("+" if unacc >= 0 else "-", human(abs(unacc)))
+    purg_str = human(purg) if purg is not None else "未知"
+    rem_str = ("%s%s" % ("+" if gap >= 0 else "-", human(abs(gap)))) if gap is not None else "?"
+    L.append("- **对账总览**：`/bin/df` 数据卷已用 **%s** vs 可见顶层合计 **%s** → 未见差额 **%s**；其中 macOS Purgeable（可清除空间）**%s**，扣减后剩余差额 **%s**" % (
+        human(df_u), human(vis), gap_str, purg_str, rem_str))
+    if unacc < 0:
+        L.append("  - 差额为负通常说明家目录或应用内存在未计入去重的 APFS 克隆共享块或稀疏文件，并非异常。")
+    if va.get("home_dup_shared_deducted"):
+        L.append("  - 顶层合计已扣除重复副本扫描识别出的已共享 APFS 克隆 %s。" % human(va["home_dup_shared_deducted"]))
+    L += ["", "| 顶层区域 | 可见估算 |", "|---|---|"]
+    L += ["| `%s` | %s |" % (r["label"], human(r["bytes"])) for r in (va.get("breakdown") or [])]
+    snaps = va.get("local_snapshots") or {}
+    if snaps.get("checked"):
+        if snaps.get("count"):
+            L.append("")
+            L.append("- **APFS 本地快照**：发现 **%d 个**（会锁住已删文件物理块，如确认无需回滚可由用户手动执行 `sudo tmutil deletelocalsnapshots <日期>`）：%s" % (
+                snaps["count"], "、".join("`%s`" % x for x in snaps["snapshots"][:5])))
+        else:
+            L.append("")
+            L.append("- **APFS 本地快照**：0 个")
+    spot = va.get("spotlight") or {}
+    if spot:
+        s_state = "启用" if spot.get("enabled") is True else ("禁用" if spot.get("enabled") is False else "未查")
+        d_txt = "、".join("%s CPU %.0f%% / %s" % (d["name"], d["cpu"], human(d["rss_bytes"])) for d in (spot.get("daemons") or [])) or "无活跃守护进程"
+        log_info = spot.get("log") or {}
+        log_txt = "近 30 分钟索引/合并错误 %d 条（另普通文件消失 %d 条）" % (
+            log_info.get("index_errors", 0), log_info.get("benign_missing", 0)) if log_info else "日志未查"
+        warn_tag = " ⚠ **%s**" % spot["warning"] if spot.get("warning") else ""
+        L.append("- **Spotlight 健康度**：索引%s；%s；%s；用户 CoreSpotlight %s%s" % (
+            s_state, d_txt, log_txt, human(spot.get("user_corespotlight_bytes") or 0), warn_tag))
+    fsev = va.get("fseventsd")
+    if fsev:
+        f_warn = " ⚠ **%s**" % fsev["warning"] if fsev.get("warning") else "（正常）"
+        L.append("- **`.fseventsd` 元数据**：目录项数 %d / 目录表 %s%s" % (fsev["nlink"], human(fsev["dir_meta_bytes"]), f_warn))
+    ul = va.get("unlinked_open") or {}
+    if ul.get("checked"):
+        if ul.get("count"):
+            top_u = "；".join("`%s`（%s，%s）" % (display(r["path"]), human(r["bytes"]), ",".join(h["cmd"] for h in r["holders"][:2])) for r in ul.get("top", [])[:5])
+            L.append("- **已删未释放幽灵文件（≥50 MiB）**：%d 个，合计 %s — %s" % (ul["count"], human(ul["total_bytes"]), top_u))
+        else:
+            L.append("- **已删未释放幽灵文件（≥50 MiB）**：0 个")
+    if va.get("sudo_du_command"):
+        L.append("- **系统黑盒只读排查命令（Skill 不代跑 `sudo`，需核实时请在终端手动执行）**：`%s`" % va["sudo_du_command"])
+    return L
+
+
 def render(res, args):
     s = lambda xs: sum((x.get("bytes") or 0) for x in xs)
     df, t1, tw, t2, t3, t3r = res["df"], res["tier1"], res["tier1_wait_app"], res["tier2"], res["tier3"], res["tier3_protected_ref"]
     keep_all, gr, un, vp, wb = res["keep"], res["growth"], res["unclassified"], res["video_products"], res["worktree_breakdown"]
     cov = res["coverage"]
+    cc = res.get("chrome_clone_summary")
+    t1_eff = tier1_effective_bytes(t1, cc)
+    if cc and cc.get("idle_count") and cc.get("probe_ok"):
+        t1_head = "预计实释 %s（名义合计 %s；其中 %d 份 Chrome 克隆残留为 APFS 共享块，删完独享约 %s）" % (
+            human(t1_eff), human(s(t1)), cc["idle_count"], human(cc["unique_idle_bytes"]))
+    elif cc and cc.get("idle_count") and not cc.get("probe_ok"):
+        t1_head = "名义合计 %s（含 %d 份 Chrome 克隆残留，APFS 物理块不可测，实释通常远小于名义值）" % (human(s(t1)), cc["idle_count"])
+    else:
+        t1_head = "合计 %s" % human(s(t1))
     L = ["# 叁笙清理 · 快速分档体检（只读）", "",
          "时间 %s；耗时 %ss（%s）；数据卷已用 %s / 可用 %s（/bin/df）" % (
              res["created_at"], res["elapsed_seconds"], phases_text(res["phases"]), human(df["used"]), human(df["avail"])),
@@ -2198,10 +2910,11 @@ def render(res, args):
              (res.get("quarantine_summary") or {}).get("expired_7d_count", 0),
              human((res.get("quarantine_summary") or {}).get("expired_7d_bytes", 0))),
          *(["冷存台账健康摘要：" + "；".join("%s %d 批（%s）" % (k, v["count"], human(v["bytes"])) for k, v in (res.get("cold_ledger_summary") or {}).items())] if res.get("cold_ledger_summary") else []),
+         *render_volume_audit(res.get("volume_audit")),
          "",
          "第1档统一规则：白名单类别 + 无进程打开 + 对应 App 未运行 + 静默期无写入（默认 %g 小时；卡片更严时取较严者，如视频渲染/Library/Caches 24 小时）。"
          "每项先跑“检查”命令（无输出才继续），再跑“删除”命令；删除命令原生优先，其余为 `/usr/bin/find -x DIR -mindepth 1 -delete`（保留目录本身、不跟随链接），不使用 `rm -rf`。" % args.quiet_hours,
-         "", "## 第 1 档 可再生缓存 · 合计 %s（用户批准后执行）" % human(s(t1)), "",
+         "", "## 第 1 档 可再生缓存 · %s（用户批准后执行）" % t1_head, "",
          "| 类别 | 路径 | 大小 | 最近写入 | 静默期 | 检查（先跑） | 删除（后跑） |", "|---|---|---|---|---|---|---|"]
     L += ["| %s | `%s` | %s | %s | %gh | `%s` | `%s` |" % (x["category"], display(x["path"]), human(x["bytes"]), _lw(x), x["quiet_hours"],
           x["check_command"].replace(x["path"], display(x["path"])).replace("|", "\\|"), x["command"]) for x in sorted(t1, key=lambda x: -(x["bytes"] or 0))] or ["| — | 无 | | | | | |"]

@@ -806,3 +806,194 @@ def test_chrome_main_starts_and_matches_running():
     assert triage.matches_running(6450.0, starts) is True
     assert triage.matches_running(1000.0, starts) is False
     assert triage.chrome_main_starts(ps_output="", now=10000.0) == []
+
+
+def test_tool_state_consumer_skips_data_json_but_blocks_code_and_config_json(tmp_path, monkeypatch):
+    """普通数据产出 JSON（如 asr.json、result.json）与历史记录不算工具状态依赖；脚本与配置 JSON 必须继续拦截。"""
+    assert triage.is_tool_state_consumer("") is False
+    assert triage.is_tool_state_consumer("/w/eval/asr.json") is False
+    assert triage.is_tool_state_consumer("/w/reports/result.json") is False
+    assert triage.is_tool_state_consumer("/w/_archive/src/run.py") is False
+    assert triage.is_tool_state_consumer("/w/records/config.json") is False
+    assert triage.is_tool_state_consumer("/w/src/run.py") is True
+    assert triage.is_tool_state_consumer("/w/package.json") is True
+    assert triage.is_tool_state_consumer("/w/.vscode/settings.json") is True
+    assert triage.is_tool_state_consumer("/w/pyproject.toml") is True
+
+    home = tmp_path / "home"
+    uv_cache = home / ".cache" / "uv"
+    npm_npx = home / ".npm" / "_npx"
+    uv_cache.mkdir(parents=True)
+    npm_npx.mkdir(parents=True)
+    repo = tmp_path / "work"
+    _git_repo(repo, {
+        "eval/asr.json": '{"interpreter": "/Users/demo/.cache/uv/builds-v0/.tmp123/bin/python3"}\n',
+        "mcp.config.json": '{"bin": "~/.npm/_npx/deadbeef/node_modules/.bin/tool"}\n',
+    })
+    monkeypatch.setattr(triage, "HOME", str(home))
+    refs = triage.tool_state_refs([str(uv_cache), str(npm_npx)], repo=str(repo))
+    assert str(uv_cache) not in refs
+    assert str(npm_npx) in refs and refs[str(npm_npx)][0].endswith("mcp.config.json")
+
+
+def test_hf_hub_summary_counts_shared_blobs_incomplete_and_orphans(tmp_path, monkeypatch):
+    """HF 模型经软链指向 hub/blobs/ 时必须计入真实权重大小，同时检出 .incomplete 残片与孤立共享 blob。"""
+    # 空目录平滑返回
+    assert triage.hf_hub_summary(str(tmp_path / "missing"))["models"] == {}
+
+    hub = tmp_path / "home" / ".cache" / "huggingface" / "hub"
+    blobs = hub / "blobs" / "aa"
+    blobs.mkdir(parents=True)
+    shared_w = blobs / "shared_weight"
+    shared_w.write_bytes(b"w" * 200_000)
+    orphan_w = blobs / "orphan_weight"
+    orphan_w.write_bytes(b"o" * 180_000)
+
+    # 模型 A：本体几乎全靠软链指向 hub/blobs/aa/shared_weight
+    m_shared = hub / "models--Org--Large"
+    (m_shared / "blobs").mkdir(parents=True)
+    (m_shared / "snapshots" / "rev1").mkdir(parents=True)
+    (m_shared / "blobs" / "h1").symlink_to("../../blobs/aa/shared_weight")
+    (m_shared / "snapshots" / "rev1" / "model.bin").symlink_to("../../blobs/h1")
+
+    # 模型 B：本地权重 + 未下完残片
+    m_local = hub / "models--Org--Small"
+    (m_local / "blobs").mkdir(parents=True)
+    (m_local / "snapshots" / "rev1").mkdir(parents=True)
+    (m_local / "blobs" / "b1").write_bytes(b"s" * 120_000)
+    (m_local / "blobs" / "b1.001.incomplete").write_bytes(b"p" * 60_000)
+    (m_local / "snapshots" / "rev1" / "model.bin").symlink_to("../../blobs/b1")
+
+    # 额外本地模型目录（LM Studio）
+    lms = tmp_path / "home" / ".lmstudio" / "models"
+    lms.mkdir(parents=True)
+    (lms / "demo.gguf").write_bytes(b"g" * 150_000)
+
+    s = triage.hf_hub_summary(str(hub))
+    info_a = s["models"][str(m_shared)]
+    info_b = s["models"][str(m_local)]
+    assert info_a["shared_blob_bytes"] >= 200_000 and info_a["total_bytes"] >= 200_000
+    assert info_b["incomplete_bytes"] >= 60_000 and info_b["local_bytes"] >= 180_000
+    assert s["orphan_blobs_count"] == 1 and s["orphan_blobs_bytes"] >= 180_000
+
+    # 端到端 tier3：即使模型 A 本地 du 很小，仍能凭 hub/blobs 真实体积被检出，且孤立权重与 LM Studio 同步上榜
+    monkeypatch.setattr(triage, "HOME", str(tmp_path / "home"))
+    ctx = _ctx(tmp_path)
+    ctx.args.min_gb = 0.0001
+    rows = triage.tier3(ctx, claimed=[])
+    by_path = {r["path"]: r for r in rows}
+    assert str(m_shared) in by_path and "hub/blobs" in by_path[str(m_shared)]["note"]
+    assert str(m_local) in by_path and by_path[str(m_local)]["bytes"] >= 180_000
+    assert str(hub / "blobs") in by_path and by_path[str(hub / "blobs")]["category"] == "HF 孤立共享权重"
+    assert str(lms) in by_path and by_path[str(lms)]["category"] == "LM Studio 模型"
+
+
+def test_chrome_clone_physical_summary_dedupes_shared_extents_and_handles_fallback(tmp_path):
+    """Chrome 克隆共享的 APFS 物理块只计一次，与 App/在用克隆共享的不计入独享释放；取不到偏移时安全回退。"""
+    # 空输入
+    empty = triage.chrome_clone_physical_summary([], [])
+    assert empty["idle_count"] == 0 and empty["unique_idle_bytes"] == 0 and empty["probe_ok"] is True
+
+    app = tmp_path / "Chrome.app"
+    held = tmp_path / "clones" / "held"
+    idle1 = tmp_path / "clones" / "idle1"
+    idle2 = tmp_path / "clones" / "idle2"
+    for d in (app, held, idle1, idle2):
+        d.mkdir(parents=True)
+    # 写 128 KiB 文件确保有真实磁盘块
+    payload = b"A" * (128 * 1024)
+    (app / "main.bin").write_bytes(payload)
+    (held / "main.bin").write_bytes(payload)
+    (idle1 / "main.bin").write_bytes(payload)
+    (idle2 / "main.bin").write_bytes(payload)
+    (idle1 / "old.bin").write_bytes(b"B" * (128 * 1024))
+    (idle2 / "old.bin").write_bytes(b"B" * (128 * 1024))
+
+    # 模拟 APFS 物理偏移：main.bin 在四处共享偏移 1000；old.bin 在两份闲置克隆间共享偏移 2000
+    def fake_off(fp):
+        return 1000 if fp.endswith("main.bin") else 2000
+
+    s = triage.chrome_clone_physical_summary([str(idle1), str(idle2)], [str(held)], app_path=str(app), offset_fn=fake_off)
+    assert s["probe_ok"] is True
+    assert s["nominal_idle_bytes"] >= 4 * 128 * 1024
+    # 删 idle1+idle2 只释放 1 份 old.bin（约 128 KiB），main.bin 被 app/held 持有不释放，第 2 份 old.bin 共享不重复计
+    assert 128 * 1024 <= s["unique_idle_bytes"] < 2 * 128 * 1024
+    assert s["shared_idle_bytes"] >= 3 * 128 * 1024
+
+    # 反例：物理偏移探测全部失败（非 APFS）时，probe_ok=False 且回退名义体积，不误报为 0
+    s_fail = triage.chrome_clone_physical_summary([str(idle1)], [], app_path=str(app), offset_fn=lambda _p: None)
+    assert s_fail["probe_ok"] is False and s_fail["unique_idle_bytes"] == s_fail["nominal_idle_bytes"]
+
+    # 结合 tier1_effective_bytes：非 Chrome 项保持原体积，Chrome 项替换为独享物理体积
+    t1 = [
+        {"path": str(idle1), "parent": triage.CHROME_CLONE_ROOT, "bytes": 2 * 128 * 1024},
+        {"path": str(idle2), "parent": triage.CHROME_CLONE_ROOT, "bytes": 2 * 128 * 1024},
+        {"path": "/tmp/other-cache", "bytes": 500_000},
+    ]
+    assert triage.tier1_effective_bytes(t1, s) == 500_000 + s["unique_idle_bytes"]
+
+    # 真实 macOS APFS 克隆实测（cp -c 共享块不重复计入独享释放）
+    if sys.platform == "darwin":
+        real_app = tmp_path / "real_app"
+        real_idle = tmp_path / "real_idle"
+        real_app.mkdir()
+        real_idle.mkdir()
+        src = real_app / "big.bin"
+        src.write_bytes(b"Z" * (256 * 1024))
+        rc = subprocess.run(["/bin/cp", "-c", str(src), str(real_idle / "big.bin")]).returncode
+        if rc == 0:
+            real_sum = triage.chrome_clone_physical_summary([str(real_idle)], [], app_path=str(real_app))
+            assert real_sum["probe_ok"] is True
+            assert real_sum["nominal_idle_bytes"] >= 256 * 1024
+            assert real_sum["unique_idle_bytes"] == 0 and real_sum["shared_idle_bytes"] >= 256 * 1024
+
+
+def test_volume_audit_parsers_and_render():
+    """整卷对账各只读解析器（快照、Spotlight 日志、幽灵大文件、渲染命令卡）覆盖正反例与空输入。"""
+    # 快照解析
+    assert triage.parse_local_snapshots("") == []
+    snaps = triage.parse_local_snapshots(
+        "Snapshots for disk /:\ncom.apple.TimeMachine.2026-12-01-100000.local\ncom.apple.TimeMachine.2026-12-01-100000.local\n"
+    )
+    assert snaps == ["com.apple.TimeMachine.2026-12-01-100000.local"]
+
+    # Spotlight 日志解析：区分普通文件消失噪音 vs 真实索引/合并错误
+    assert triage.parse_spotlight_log("")["index_errors"] == 0
+    log_txt = "\n".join([
+        'Filtering the log data using "..."',
+        'Timestamp Ty Process[PID:TID]',
+        '2026-12-18 05:34:08.623 E  mds_stores[530:1] [com.apple.spotlightindex:General] OuterMerge:9120: Merging failed',
+        '2026-12-18 05:35:36.376 E  mds[370:2] [com.apple.libsystem.sandbox:] sandbox_extension_issue_file failed for /tmp/a: 2 (No such file or directory)',
+    ])
+    pl = triage.parse_spotlight_log(log_txt)
+    assert pl["total_errors"] == 2 and pl["index_errors"] == 1 and pl["benign_missing"] == 1
+
+    # lsof +L1 解析：跨进程共享同一 inode 去重，并按 min_bytes 过滤
+    assert triage.parse_lsof_unlinked("")["count"] == 0
+    lsof_txt = "\n".join([
+        "p100", "cAppA", "f5", "tREG", "s80000000", "i999", "n/tmp/deleted-big.log",
+        "p200", "cAppB", "f6", "tREG", "s80000000", "i999", "n/tmp/deleted-big.log",
+        "p300", "cSmall", "f7", "tREG", "s1024", "i888", "n/tmp/tiny.tmp",
+    ])
+    ul = triage.parse_lsof_unlinked(lsof_txt, min_bytes=50 * 1024 * 1024)
+    assert ul["count"] == 1 and ul["total_bytes"] == 80_000_000 and len(ul["top"][0]["holders"]) == 2
+
+    # render_volume_audit：差额偏大时渲染只读 sudo du 命令卡，但不自动执行
+    va = {
+        "df_used_bytes": 500 * triage.GB,
+        "visible_bytes": 440 * triage.GB,
+        "home_dup_shared_deducted": 0,
+        "unaccounted_bytes": 60 * triage.GB,
+        "purgeable_bytes": 20 * triage.GB,
+        "gap_after_purgeable_bytes": 40 * triage.GB,
+        "breakdown": [{"label": "~（当前用户家目录）", "bytes": 400 * triage.GB}],
+        "local_snapshots": {"checked": True, "count": 0, "snapshots": []},
+        "spotlight": {"enabled": True, "daemons": [], "log": pl, "user_corespotlight_bytes": 100 * 1024 * 1024, "warning": None},
+        "fseventsd": {"path": "/System/Volumes/Data/.fseventsd", "nlink": 65535, "dir_meta_bytes": 12 * 1024 * 1024, "warning": "触顶"},
+        "unlinked_open": {"checked": True, **ul},
+        "need_sudo_hint": True,
+        "sudo_du_command": triage.SUDO_HIDDEN_DU_CMD,
+    }
+    md = "\n".join(triage.render_volume_audit(va))
+    assert "整卷对账与系统隐患自检" in md and "sudo /usr/bin/du -xsh" in md and "deleted-big.log" in md
+    assert triage.render_volume_audit(None) == []

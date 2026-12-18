@@ -27,10 +27,11 @@ See [GitHub Releases](https://github.com/sanshengai/sansheng-disk-cleanup/releas
 
 `scripts/triage.py` measures in parallel without modifying your disk and organizes findings into:
 
-- **Tier 1 (regenerable caches)**: allowlisted caches with no open handles and no writes during the quiet window, paired with check/delete commands.
+- **Full-volume reconciliation & system health audit (no `sudo`)**: reconciles `/bin/df` Data volume usage against top-level visible folders alongside macOS Purgeable space, APFS local snapshots, Spotlight daemon/log health, `.fseventsd` metadata pressure and unlinked-but-open ghost files (`lsof +L1`), emitting a read-only `sudo du` diagnostic card only when an unaccounted gap or warning warrants manual inspection.
+- **Tier 1 (regenerable caches)**: allowlisted caches with no open handles and no writes during the quiet window, paired with check/delete commands; Chrome `code_sign_clone` remnants are deduplicated by APFS physical extents so reported reclaimable space reflects real freed bytes instead of inflated nominal `du` totals.
 - **Tier 2 (removable worktrees)**: verified unlocked, clean, unreferenced and pushed to remote (`git worktree remove`).
 - **AI Agent sessions & history**: read-only inventory of Claude Code, Codex, Antigravity, Grok and Cursor session folders, generated assets and shared SQLite databases -- handled right inside the same conversation alongside ordinary disk usage.
-- **Tier 3 (large folders, growth diff & duplicates)**: `--prev` growth diff reconciled against `/bin/df`, plus APFS duplicate payload distribution (≥20 MB).
+- **Tier 3 (local AI models, large folders, growth diff & duplicates)**: covers HuggingFace (resolving `hub/blobs` shared weight symlinks, `.incomplete` remnants and orphan blobs), Ollama, LM Studio, Whisper, PyTorch and ModelScope caches; `--prev` growth diff reconciled against `/bin/df`, plus APFS duplicate payload distribution (≥20 MB).
 
 ### 2. Free-form LLM investigation, chat-first approval
 

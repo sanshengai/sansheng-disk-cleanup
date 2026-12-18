@@ -831,3 +831,18 @@ def test_short_consent_verified_obsolete_and_empty_or_refusal_counterexamples(wo
         qa.main(["purge", "--orphan-scan", str(odir), "--days", "0", "--user-text", "先别删"])
     qa.main(["purge", "--orphan-scan", str(odir), "--days", "0", "--user-text", "同意"])
     assert not os.path.exists(q)
+
+
+def test_regenerable_cache_ignores_data_output_json_but_refuses_config_json(world, monkeypatch):
+    """评测/转写类数据 JSON 记录的缓存路径不误拦可再生缓存；但活跃配置 JSON 引用仍须按工具状态硬拒。"""
+    monkeypatch.setattr(triage, "HARD_KEEP", ("/.git",))
+    d = world["work"] / "regen" / "uv-cache"
+    mk(str(d / "archive-v0" / "pkg.whl"))
+    mk(str(world["work"] / "eval" / "asr.json"), json.dumps({"interpreter": f"{d}/builds-v0/.tmp1/bin/python3"}))
+    p_ok = plan(world, [item(d)], text="同意清理 uv 缓存")
+    assert p_ok["results"][0]["status"] == "ok", p_ok["results"][0]
+
+    cfg = mk(str(world["work"] / "tool-config.json"), json.dumps({"cache_dir": str(d)}))
+    p_ref = plan(world, [item(d)], text=f"同意删除：{d}")
+    assert p_ref["results"][0]["status"] == "refused" and any("工具状态" in x for x in p_ref["results"][0]["refusals"])
+    os.remove(cfg)

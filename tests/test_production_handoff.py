@@ -88,7 +88,7 @@ def test_triage_cli_writes_protection_and_review_in_report(world, monkeypatch):
     raw = str(manifest.parent / "raw.mov")
     out = world["tmp"] / "scan"
     monkeypatch.setattr(sys, "argv", ["triage.py", "--out", str(out), "--no-video", "--no-dups",
-                                     "--no-wt-breakdown", "--production-manifest", str(manifest)])
+                                     "--no-wt-breakdown", "--no-volume-audit", "--production-manifest", str(manifest)])
     monkeypatch.setattr(triage.Ctx, "snapshot_lsof", lambda ctx: setattr(ctx, "lsof_ok", True))
     monkeypatch.setattr(triage, "breadth_first", lambda ctx: setattr(ctx, "du_timeouts", []))
     monkeypatch.setattr(triage, "tier1", lambda ctx: ([{"path": raw, "bytes": 20}], [], [], []))

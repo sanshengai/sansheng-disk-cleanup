@@ -7,8 +7,8 @@ python3 scripts/triage.py --out /tmp/sansheng-triage/now [--prev 上次/triage.j
 ```
 
 - 默认纯只读，输出 `triage.md` 和 `triage.json`，不写家目录。
-- 分五块呈现：**第 1 档可再生缓存**（白名单 + 无进程占用 + 静默期无写入）、**第 2 档可移除工作树**（HEAD 已在远端/无未提交/无占用）、**AI Agent 会话与历史**（独立只读盘点，哪怕单目录低于 `--min-gb` 也会出现）、**第 3 档需判断大目录**、**保留/受保护**。
-- 追求极速初查时可加 `--no-dups --no-video`；查空间暴涨原因时传 `--prev <上次 triage.json>`，自动列出新增与增长目录并核对 `/bin/df` 差额。
+- 分六块呈现：**整卷对账与系统隐患自检**（免 `sudo` 核对 `/bin/df` vs 顶层可见占用、Purgeable、本地快照、Spotlight 健康度、`.fseventsd` 与已删未释放幽灵大文件）、**第 1 档可再生缓存**（白名单 + 无进程占用 + 静默期无写入；Chrome 启动克隆自动按 APFS 物理块去重估算真实可释放量）、**第 2 档可移除工作树**（HEAD 已在远端/无未提交/无占用）、**AI Agent 会话与历史**（独立只读盘点，哪怕单目录低于 `--min-gb` 也会出现）、**第 3 档需判断大目录与本地模型**（含 HuggingFace `hub/blobs` 共享权重软链解析、孤立权重及 Ollama / LM Studio / Whisper / PyTorch / ModelScope）、**保留/受保护**。
+- 追求极速初查时可加 `--no-dups --no-video --no-volume-audit`；查空间暴涨原因时传 `--prev <上次 triage.json>`，自动列出新增与增长目录并核对 `/bin/df` 差额。
 
 ## 2. 自由深查（发挥模型推理）
 
@@ -25,7 +25,8 @@ python3 scripts/triage.py --out /tmp/sansheng-triage/now [--prev 上次/triage.j
 
 - **APFS 克隆共享块**：多个目录间做了克隆（如 `cp -c`、工作树或 `clone_dedupe.py`）时，`du` 会重复计入物理体积，删掉其中一份并不会释放全部名义体积。
 - **APFS 异步回收**：删除几十 GB 或数百万文件后，`/bin/df` 可用空间可能需要几分钟才逐步回落。
-- **本地快照**：Time Machine 或系统升级产生的本地快照会锁住已删文件的物理块；用 `tmutil listlocalsnapshots /` 只读查看，需清理时把 `sudo tmutil deletelocalsnapshots ...` 命令交给用户自行执行。
+- **本地快照**：Time Machine 或系统升级产生的本地快照会锁住已删文件的物理块；`triage.py` 自动用 `tmutil listlocalsnapshots` 只读核查，需清理时把 `sudo tmutil deletelocalsnapshots ...` 命令交给用户自行执行。
+- **系统级隐藏占用与黑盒差额**：`triage.py` 的「整卷对账与系统隐患自检」会免 `sudo` 对比 `/bin/df` 已用与数据卷顶层可见目录合计，并查 macOS Purgeable 可清除空间、Spotlight 状态与近 30 分钟索引日志、`.fseventsd` 目录项是否接近 65535 上限，以及 `lsof +L1` 已删未释放大文件。扣除 Purgeable 后差额仍 ≥ 10 GiB 或出现异常信号时，报告直接给出纯只读 `sudo /usr/bin/du -xsh ...` 命令卡供用户在终端自查，不越权执行 `sudo`。
 
 ## 4. 多 Agent 并发原则（谁产谁自清）
 

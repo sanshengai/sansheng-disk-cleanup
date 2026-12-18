@@ -18,7 +18,7 @@ metadata:
 
 ## 三步流程
 
-1. **只读探明事实**：先运行 `python3 scripts/triage.py --out /tmp/sansheng-triage/now` 拿分档全景（覆盖可再生缓存、工作树、AI Agent 会话与历史、大目录与增长差额），再按需用只读命令自由深查疑点目录，回答“谁产的 / 做完没 / 还有谁在用 / 删后能否恢复”。
+1. **只读探明事实**：先运行 `python3 scripts/triage.py --out /tmp/sansheng-triage/now` 拿分档全景（覆盖整卷对账与系统隐患自检、可再生缓存、工作树、AI Agent 会话与历史、本地模型与大目录、增长差额），再按需用只读命令自由深查疑点目录，回答“谁产的 / 做完没 / 还有谁在用 / 删后能否恢复”。
 2. **在对话里拍板**：将常规占用与 AI Agent 旧会话合并呈报，按风险分档列清体积、依据、后果和恢复办法，直接请用户一句话拍板或点名取舍。正在运行的并发 Agent 任务产生的过程件，优先由对应会话自行清理，不背后硬删。
 3. **安全执行与复核**：将已批准条目写成 `items.json`，通过 `scripts/quick_act.py plan` → `run --pilot` → `run` 执行（`--run` 放持久目录，不放 `/tmp`）。重复大文件需保留原路径时用 `scripts/clone_dedupe.py` 做 APFS 克隆去重；冷数据外移用 `scripts/cold_store.py`。
 

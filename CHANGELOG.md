@@ -2,6 +2,19 @@
 
 ## [未发布]
 
+新增免 `sudo` 整卷对账与系统隐患自检，一键看清是否存在 Spotlight 异常索引、APFS 快照或幽灵大文件等隐藏占用，同时修准 Chrome 启动克隆、HuggingFace 共享权重与包缓存引用的计量和判定 -- 全部向后兼容现有配置与命令。
+
+**新增**
+
+- **免 `sudo` 整卷对账与系统隐患自检**：`triage.py` 默认对比 `/bin/df` 数据卷已用空间与顶层可见目录合计，并行核查 macOS Purgeable 可清除空间（纯标准库 `ctypes`）、APFS 本地快照、Spotlight 索引状态与近 30 分钟错误日志（区分真实索引合并错误与普通文件消失噪音）、`.fseventsd` 目录项触顶预警及 `lsof +L1` 已删未释放大文件；差额偏大或出现异常信号时自动提供只读 `sudo du` 排查命令卡（永不代跑 `sudo`）。可用 `--no-volume-audit` 跳过。
+- **扩展本地 AI 模型缓存盘点**：第 3 档补充扫描 LM Studio（`~/.lmstudio/models`、`~/.cache/lm-studio/models`）、Whisper（`~/.cache/whisper`）、PyTorch Hub（`~/.cache/torch/hub`）与 ModelScope（`~/.cache/modelscope/hub`），同时识别 HuggingFace `hub/blobs/` 中无模型引用的孤立共享权重与 `.incomplete` 未下完残片。
+
+**修复**
+
+- **修准 Chrome 启动克隆残留的真实可释放体积**：对 `com.google.Chrome.code_sign_clone` 按 APFS 物理块去重，区分名义 `du` 合计与扣除安装版/在用克隆共享块后的独享体积，不再把共享克隆虚报成上百 GB 第 1 档可释放空间；非 APFS 或物理偏移不可测时自动回退名义口径并注明。
+- **修准 HuggingFace 共享权重模型计量**：解析 `models--*` 内指向 `hub/blobs/` 的多层软链并按 inode 去重，避免实际占数 GB 的大模型因目录本身仅含软链而低于阈值漏报。
+- **减少包缓存被普通数据 JSON 误拦**：`triage.py` 与 `quick_act.py` 统一口径，区分真实脚本/配置（如 `.py`、`package.json`、`*config*.json`、`*settings*.json`）与历史记录或普通评测/转写产出 JSON，避免类似 `~/.cache/uv` 的可再生缓存因历史产出里记录过临时解释器路径而被误锁为工具状态；真实脚本与活跃配置引用继续严格拦截。
+
 ## [1.1.0] -- 2026-12-14
 
 简化确认流程，彻底去掉「必须让用户复制完整路径与不用隔离原话」的繁琐门禁 -- 盘点方案在对话里讲清后，回一句「同意 / 同意删除 / ok / yes」即可直接执行清理，所有硬安全底线继续死守。
