@@ -69,6 +69,7 @@ TRANSCRIPT_GLOBS = (
     HOME + "/.gemini/antigravity-cli/conversations/*.db",
     HOME + "/.gemini/antigravity-cli/conversations/*.db-wal",
     HOME + "/.gemini/antigravity-cli/brain/*/.system_generated/logs/transcript*.jsonl",
+    HOME + "/Library/Application Support/orca/agy-sessions/*/brain/*/.system_generated/logs/transcript*.jsonl",
 )
 QUARANTINE_TAG = ".待删-"
 QUARANTINE_RX = re.compile(r"\.待删-(\d{8})$")
@@ -717,10 +718,13 @@ INVOKED_CID_RX = re.compile(rb'"conversationId"\s*:\s*"([0-9a-f]{8}-[0-9a-f]{4}-
 
 
 def antigravity_session_id(f):
-    if "/antigravity-cli/conversations/" in f:
+    if "/antigravity-cli/conversations/" in f or re.search(r"/orca/agy-sessions/[^/]+/conversations/", f):
         m = UUID_RX.search(os.path.basename(f))
         return m.group(1).lower() if m else None
-    m = re.search(r"/antigravity-cli/brain/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$)", f, re.I)
+    m = re.search(
+        r"/(?:antigravity-cli|orca/agy-sessions/[^/]+)/brain/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:/|$)",
+        f, re.I,
+    )
     return m.group(1).lower() if m else None
 
 

@@ -16,7 +16,7 @@ git status / merge-base）分档。只读：不删、不改、不写家目录。
 """
 import production_handoff
 
-import argparse, bisect, collections, ctypes, fcntl, glob, json, os, re, shlex, struct, subprocess, sys, tempfile, time
+import argparse, bisect, collections, ctypes, fcntl, glob, json, os, re, shlex, shutil, struct, subprocess, sys, tempfile, time
 from urllib.parse import unquote
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
@@ -27,9 +27,24 @@ try:
 except Exception:  # noqa: BLE001
     protect = None
 
+def darwin_user_temp_dir():
+    """解析 macOS 真实每用户临时目录（/var/folders/.../T）。
+    Orca 等多会话宿主会把进程 TMPDIR 覆写到 /tmp/oacp-*，直接信 TMPDIR 会漏扫真实的 T/X/C（视频抽帧缓存、Chrome 克隆等）。"""
+    if sys.platform == "darwin":
+        try:
+            p = subprocess.run(["/usr/bin/getconf", "DARWIN_USER_TEMP_DIR"],
+                               capture_output=True, text=True, timeout=5)
+            d = (p.stdout or "").strip()
+            if p.returncode == 0 and d and os.path.isdir(d):
+                return os.path.realpath(d)
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
+
+
 HOME = os.path.expanduser("~")
 _INIT_HOME = HOME
-TMP = os.path.realpath(os.environ.get("TMPDIR") or "/tmp")
+TMP = darwin_user_temp_dir()
 STAT = "/usr/bin/stat"  # 本机 PATH 里可能是 GNU stat，BSD 参数会报错
 GB = 1024 ** 3   # 本报告全程用 GiB（1024³），与 /bin/df 一致
 XDIR = os.path.join(os.path.dirname(TMP.rstrip("/")), "X")   # 与 $TMPDIR(T) 同级的 X 目录（Chrome 代码签名克隆）
@@ -48,6 +63,8 @@ APP_RULES = [
     (r"/Caches/Google|com\.google\.Chrome|chrome_crashpad", "Google Chrome", r"(^|/)Google Chrome( Helper.*)?$"),
     (r"/Caches/(Cursor|com\.todesktop|com\.anysphere)", "Cursor", r"(^|/)Cursor( Helper.*)?$"),
     (r"/Caches/(Claude|claude-cli-nodejs|com\.anthropic)", "Claude", r"(^|/)Claude( Helper.*)?$|(^|/)claude$"),
+    (r"/Caches/(?:orca-updater|com\.stablyai\.orca)\b|/Application Support/orca/(?:Cache|Code Cache|GPUCache|GraphiteDawnCache|DawnGraphiteCache|DawnWebGPUCache|logs)\b",
+     "Orca", r"(^|/)Orca( Helper.*)?$|(^|/)orcad$"),
     (r"/Caches/(Homebrew|cask)", "Homebrew", r"(^|/)brew$"),
 ]
 # (c) 程序本体（删了要重装才能用），不是缓存：不进第1档，降到第3档
@@ -657,6 +674,19 @@ TIER1 = [
     ("Gradle 缓存", [HOME + "/.gradle/caches"], "构建时重新下载", None),
     ("bun 缓存", [HOME + "/.bun/install/cache"], "重新下载", None),
     ("应用缓存 Library/Caches", [HOME + "/Library/Caches/*"], "应用缓存，关闭应用后可再生；com.apple.* 不列", 24),
+    ("Orca 更新包与浏览器缓存",
+     [HOME + "/Library/Caches/orca-updater",
+      HOME + "/Library/Application Support/orca/Cache",
+      HOME + "/Library/Application Support/orca/Code Cache",
+      HOME + "/Library/Application Support/orca/GPUCache",
+      HOME + "/Library/Application Support/orca/GraphiteDawnCache",
+      HOME + "/Library/Application Support/orca/DawnGraphiteCache",
+      HOME + "/Library/Application Support/orca/DawnWebGPUCache"],
+     "Orca 自动更新下载包与内置浏览器/GPU 缓存，退出后可再生", 24),
+    ("Antigravity 临时媒体缓存 (.tempmediaStorage)",
+     [HOME + "/.gemini/antigravity-cli/brain/*/.tempmediaStorage",
+      HOME + "/Library/Application Support/orca/agy-sessions/*/brain/*/.tempmediaStorage"],
+     "Antigravity 读取音视频/图片时生成的临时解码缓存（非原始素材与对话正文）；仅清理无打开句柄且满静默期的已结束会话", 24),
     ("清理 Skill 旧运行目录", [HOME + "/.sansheng/disk-cleanup/runs/*", HOME + "/.sansheng/disk-cleanup/investigations/*",
                          "/tmp/sansheng-disk-cleanup-ro/runs/*", "/tmp/sansheng-triage/*"],
      "本 Skill 历次扫描/调查的旧运行目录；保护配置在 profile.json，本机配置在 triage-local.json，清理日志在 cleanup-log.md", 168),
@@ -1481,9 +1511,88 @@ def find_repos(ctx):
     return sorted(repos)
 
 
+def orca_cli_path():
+    """按优先顺序找只读可用的 Orca CLI；未安装返回 None。"""
+    cands = [
+        os.environ.get("ORCA_CLI_COMMAND"),
+        "/Applications/Orca.app/Contents/Resources/bin/orca",
+        shutil.which("orca"),
+    ]
+    for c in cands:
+        if c and os.path.isfile(c) and os.access(c, os.X_OK):
+            return c
+    return None
+
+
+def orca_snapshot(home=None, cli=None):
+    """只读采集 Orca 托管工作树状态与自动清理规则（未装 Orca 时静默返回 None）。"""
+    home = os.path.expanduser(home or HOME)
+    ws_root = os.path.join(home, "orca", "workspaces")
+    app_dir = os.path.join(home, "Library", "Application Support", "orca")
+    exe = cli if cli is not None else orca_cli_path()
+    if not exe and not os.path.isdir(ws_root) and not os.path.isdir(app_dir):
+        return None
+    info = {
+        "cli": exe,
+        "workspaces_root": ws_root if os.path.isdir(ws_root) else None,
+        "app_data_dir": app_dir if os.path.isdir(app_dir) else None,
+        "ps_ok": False,
+        "truncated": False,
+        "by_path": {},
+        "cleanup_rules": None,
+    }
+    if not exe:
+        return info
+    rc, out, _ = run([exe, "worktree", "ps", "--json"], timeout=15)
+    if rc == 0 and out.strip():
+        try:
+            res = (json.loads(out) or {}).get("result") or {}
+            info["ps_ok"] = True
+            info["truncated"] = bool(res.get("truncated"))
+            for w in res.get("worktrees") or []:
+                if (w.get("hostId") or "local") != "local":
+                    continue
+                wp = w.get("path")
+                if not wp:
+                    continue
+                addr = (w.get("address") or {}).get("worktree")
+                agents = [
+                    {
+                        "type": a.get("agentType"),
+                        "state": a.get("state"),
+                        "name": (a.get("conversationName") or a.get("taskTitle") or "")[:40],
+                    }
+                    for a in (w.get("agents") or [])
+                ]
+                info["by_path"][os.path.realpath(wp)] = {
+                    "display_name": w.get("displayName") or os.path.basename(wp),
+                    "workspace_kind": w.get("workspaceKind"),
+                    "status": w.get("status"),
+                    "workspace_status": w.get("workspaceStatus"),
+                    "archived": bool(w.get("isArchived")),
+                    "address": addr,
+                    "agents": agents,
+                    "path": wp,
+                }
+        except ValueError:
+            pass
+    rc2, out2, _ = run([exe, "workspace", "cleanup", "rules", "--json"], timeout=15)
+    if rc2 == 0 and out2.strip():
+        try:
+            r = (json.loads(out2) or {}).get("result")
+            if isinstance(r, dict):
+                info["cleanup_rules"] = r
+        except ValueError:
+            pass
+    return info
+
+
 def worktrees(ctx):
     t = time.monotonic()
     rows, prune = [], []
+    orca_info = getattr(ctx, "orca", None)
+    orca_by_path = (orca_info or {}).get("by_path") or {}
+    orca_ws_root = os.path.realpath(os.path.join(HOME, "orca", "workspaces"))
     for repo in find_repos(ctx):
         rc, out, _ = run(["git", "-C", repo, "worktree", "list", "--porcelain"], timeout=30)
         if rc:
@@ -1522,6 +1631,20 @@ def worktrees(ctx):
         r["on_origin_main"] = rc1 == 0
         r["remote_branches"] = [l.strip() for l in out2.splitlines() if l.strip()][:5]
         r["recent"] = ctx.recent_write(p)
+        rp = os.path.realpath(p)
+        om = orca_by_path.get(rp)
+        if om or rp.startswith(orca_ws_root + "/"):
+            r["orca_managed"] = True
+            if om:
+                r["orca_status"] = om.get("status")
+                r["orca_agents"] = om.get("agents") or []
+                r["orca_address"] = om.get("address")
+                r["orca_display_name"] = om.get("display_name")
+                if om.get("address"):
+                    r["orca_rm_command"] = "orca worktree rm --worktree %s --json" % shlex.quote(om["address"])
+            else:
+                r["orca_status"] = "unlisted"
+                r["orca_agents"] = []
         return r
     with ThreadPoolExecutor(min(4, ctx.args.workers)) as ex:
         rows = list(ex.map(check, rows))
@@ -1530,6 +1653,15 @@ def worktrees(ctx):
         fails = []
         why = ctx.keep_reason(r["path"])
         if why: fails.append(why)
+        if r.get("orca_managed"):
+            active_agents = [a for a in (r.get("orca_agents") or []) if a.get("state") == "working"]
+            if r.get("orca_status") == "working" or active_agents:
+                names = "、".join(a.get("name") or a.get("type") or "agent" for a in active_agents[:2])
+                fails.append("Orca 活跃工作区（%s）" % (names or "working"))
+            elif r.get("orca_address"):
+                fails.append("Orca 托管工作树（须在对话确认后走原生 orca worktree rm，不用裸 git worktree remove）")
+            else:
+                fails.append("Orca 工作树目录（未在 worktree ps 出现，可能隐藏或归档；先核对再移除）")
         if r["locked"]: fails.append("locked")
         if r["dirty"] is None: fails.append("git status 超时/失败")
         elif r["dirty"] and not r["dirty_symlink_only"]:
@@ -1605,6 +1737,16 @@ AGENT_SESSION_SPECS = [
      "工作区状态与聊天索引；退出 Cursor 后可清理已删项目的旧工作区"),
     ("Cursor", "Library/Application Support/Cursor/User/globalStorage", "shared_db", r"(^|/)Cursor( Helper.*)?$", True,
      "含全局共享库 state.vscdb，勿整目录直删"),
+    ("Orca (Antigravity)", "Library/Application Support/orca/agy-sessions", "sessions", r"(^|/)Orca( Helper.*)?$|orca-provider-exec", False,
+     "Orca 按工作树隔离的 Antigravity 会话脑与 .tempmediaStorage 临时媒体缓存；避开正在跑的会话与未归档素材"),
+    ("Orca (临时草稿)", "Library/Application Support/orca/chat-scratch", "sessions", r"(^|/)Orca( Helper.*)?$", False,
+     "Orca 聊天临时工作目录；避开当前会话（ORCA_CHAT_SCRATCH_DIR），确认无留存产物后可清"),
+    ("Orca (会话附件)", "Library/Application Support/orca/agent-session-attachments", "assets", r"(^|/)Orca( Helper.*)?$", False,
+     "聊天上传的截图与附件缓存；确认已归档后按需清理"),
+    ("Orca (共享库)", "Library/Application Support/orca/agent-session-domain.db*", "shared_db", r"(^|/)Orca( Helper.*)?$", True,
+     "Orca 全局会话共享库，protect.py 硬保护严禁直删"),
+    ("Orca (编排库)", "Library/Application Support/orca/orchestration.db*", "shared_db", r"(^|/)Orca( Helper.*)?$", True,
+     "Orca 编排状态共享库，protect.py 硬保护严禁直删"),
 ]
 
 
@@ -2588,7 +2730,7 @@ def phases_text(ph):
     names = {"lsof": "lsof", "du_breadth": "并行 du", "tier1_checks": "第1档核对", "worktrees": "工作树",
              "video_products": "成品目录拆分", "worktree_breakdown": "worktree 拆解", "rendering": "在渲染探测", "archives": "存档核对",
              "stale_subtasks": "旧子任务", "dups": "重复副本", "archive_index": "存档定位索引",
-             "chrome_clones": "Chrome 克隆物理去重", "volume_audit": "整卷对账"}
+             "chrome_clones": "Chrome 克隆物理去重", "volume_audit": "整卷对账", "orca": "Orca 工作区"}
     return "、".join("%s %ss" % (names.get(k, k), v) for k, v in ph.items())
 
 
@@ -2679,6 +2821,7 @@ def main():
     df = df_both(HOME)
     t = time.monotonic(); ctx.rendering = rendering_dirs(); ctx.mark("rendering", t)
     breadth_first(ctx)
+    t = time.monotonic(); ctx.orca = orca_snapshot(HOME); ctx.mark("orca", t)
     t1, k1, t1_demoted, t1_wait = tier1(ctx)
     t2, k2, prune = worktrees(ctx)
     backup_state(); _BACKUP["fails"] = backup_failures()
@@ -2754,12 +2897,14 @@ def main():
     dtop = denied_top(ctx.denied)
     qsum = quarantine_summary()
     csum = cold_ledger_summary()
+    orca_worktrees = [r for r in getattr(ctx, "wt_rows", []) if r.get("orca_managed")]
     res = {"schema": "triage/2", "created_at": datetime.now().astimezone().isoformat(timespec="seconds"),
            "units": "GiB (1024^3)", "elapsed_seconds": elapsed, "phases": ctx.phase, "df": df, "tmpdir": TMP,
            "df_end": df_end, "rendering": ctx.rendering, "rendering_unchecked": list(RENDERING_UNCHECKED), "archives": arch, "backup_failures": _BACKUP.get("fails"),
            "cleanup_log": CLEANUP_LOG if CLEANUP_LOG and os.path.isfile(CLEANUP_LOG) else None,
            "quarantine_summary": qsum, "cold_ledger_summary": csum,
            "production_handoffs": handoffs, "agent_sessions": ag_sessions, "chrome_clone_summary": chrome_sum, "volume_audit": va,
+           "orca": (dict(ctx.orca, worktrees=orca_worktrees) if ctx.orca else ({"worktrees": orca_worktrees} if orca_worktrees else None)),
            "tier1": t1, "tier1_wait_app": t1_wait, "tier2": t2, "tier2_prune": prune, "tier3": t3, "tier3_protected_ref": t3_ref, "protected_production": protected_production, "referenced_ask": referenced_ask,
            "keep": keep_all, "flow_artifacts": [x["path"] for x in flows], "growth": gr, "unclassified": un,
            "video_products": vp, "worktree_breakdown": wb, "duplicates": dups, "vanished_during_scan": sorted(set(vanished)),
@@ -2880,6 +3025,61 @@ def render_volume_audit(va):
     return L
 
 
+def render_orca_workspaces(orca):
+    """渲染 Orca 托管工作树与自动清理策略（仅在检测到 Orca 时输出，非 Orca 用户零干扰）。"""
+    if not orca:
+        return []
+    wts = sorted(orca.get("worktrees") or [], key=lambda x: -(x.get("bytes") or 0))
+    rules = orca.get("cleanup_rules") or {}
+    if not wts and not rules:
+        return []
+    total_b = sum((w.get("bytes") or 0) for w in wts)
+    L = ["", "## Orca 托管工作树与自动清理策略（只读）· 工作树合计 %s（%d 棵）" % (human(total_b), len(wts)), ""]
+    L.append("每个非稀疏 `git worktree` 都会在磁盘上独立写出一份完整仓库副本（非 APFS 克隆）；确认移除时优先走原生 `orca worktree rm`，不绕过 Orca 用裸 `git worktree remove` 或 `rm`。")
+    if wts:
+        L += ["", "| 工作区 | 大小 | Orca 状态 | Git / 远端状态 | 原生处置建议 |", "|---|---|---|---|---|"]
+        for w in wts:
+            active_agents = [a for a in (w.get("orca_agents") or []) if a.get("state") == "working"]
+            ost = ("运行中（%s）" % "、".join(a.get("name") or a.get("type") or "agent" for a in active_agents[:2])) if (w.get("orca_status") == "working" or active_agents) else (w.get("orca_status") or "—")
+            gparts = []
+            if w.get("dirty"):
+                gparts.append("%d 处未提交" % w["dirty"])
+            elif w.get("dirty") == 0:
+                gparts.append("工作树干净")
+            if w.get("on_origin_main"):
+                gparts.append("已入 origin/main")
+            elif w.get("remote_branches") or w.get("tag"):
+                gparts.append("已在远端/tag")
+            else:
+                gparts.append("含未合并提交")
+            can_rm = (
+                w.get("orca_rm_command")
+                and not active_agents
+                and w.get("orca_status") != "working"
+                and not w.get("dirty")
+                and (w.get("on_origin_main") or w.get("remote_branches") or w.get("tag"))
+                and not w.get("open")
+            )
+            advice = ("用户确认后可执行：`%s`" % w["orca_rm_command"]) if can_rm else (
+                "运行中不动" if (w.get("orca_status") == "working" or active_agents) else (
+                    "含未合并提交，等汇合后再移除" if not (w.get("on_origin_main") or w.get("remote_branches") or w.get("tag")) else "有未提交或打开文件，先核对"
+                )
+            )
+            L.append("| `%s` | %s | %s | %s | %s |" % (
+                display(w["path"]), human(w.get("bytes")), ost, "；".join(gparts), advice))
+    if isinstance(rules, dict) and rules:
+        rule_keys = ("orchestrationWorkers", "merged", "inactive", "unchanged", "botWorkspaces", "automationRuns")
+        on_list = [k for k in rule_keys if isinstance(rules.get(k), dict) and rules[k].get("enabled")]
+        off_list = [k for k in rule_keys if isinstance(rules.get(k), dict) and not rules[k].get("enabled")]
+        L.append("")
+        if not on_list and off_list:
+            L.append("- **Orca 自动清理规则**：当前全部关闭（`%s`），完工工作树会持续累积；可用 `orca workspace cleanup preview --json` 预览，由用户决定是否按需开启。" % " / ".join(off_list))
+        else:
+            L.append("- **Orca 自动清理规则**：已开启 `%s`；未开启 `%s`（只读预览：`orca workspace cleanup preview --json`）。" % (
+                " / ".join(on_list) or "无", " / ".join(off_list) or "无"))
+    return L
+
+
 def render(res, args):
     s = lambda xs: sum((x.get("bytes") or 0) for x in xs)
     df, t1, tw, t2, t3, t3r = res["df"], res["tier1"], res["tier1_wait_app"], res["tier2"], res["tier3"], res["tier3_protected_ref"]
@@ -2925,6 +3125,7 @@ def render(res, args):
           "| 路径 | 大小 | 分支 | 命令 | 备注 |", "|---|---|---|---|---|"]
     L += ["| `%s` | %s | %s | `%s` | %s；备份：%s |" % (display(x["path"]), human(x["bytes"]), x["branch"], x["command"], x["note"], x.get("backup", "?")) for x in t2]
     L += ["- `%s`" % x["command"] for x in res["tier2_prune"]]
+    L += render_orca_workspaces(res.get("orca"))
     if wb:
         L += ["", "### 最大 worktree 拆解：`%s`（只读%s）" % (display(wb["path"]), "；**部分**：" + "、".join(wb["partial"]) if wb["partial"] else ""), "",
               "- 总大小 %s；已跟踪变更 %d 个；未跟踪 %d 个；被忽略 %s（%s）" % (

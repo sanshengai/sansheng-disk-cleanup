@@ -846,3 +846,28 @@ def test_regenerable_cache_ignores_data_output_json_but_refuses_config_json(worl
     p_ref = plan(world, [item(d)], text=f"同意删除：{d}")
     assert p_ref["results"][0]["status"] == "refused" and any("工具状态" in x for x in p_ref["results"][0]["refusals"])
     os.remove(cfg)
+
+
+def test_orca_antigravity_transcript_id_and_tempmedia_regenerable(tmp_path, monkeypatch):
+    """Orca 隔离目录的 Antigravity 对话 ID 能被准确识别，且 .tempmediaStorage/orca-updater 归属已登记可再生缓存。"""
+    cid = "11111111-2222-3333-4444-555555555555"
+    tr = tmp_path / "Library/Application Support/orca/agy-sessions/abcd1234/brain" / cid / ".system_generated/logs/transcript.jsonl"
+    tr.parent.mkdir(parents=True)
+    tr.write_text('{"text":"请清理已经完工的旧会话缓存目录并释放空间"}\n', encoding="utf-8")
+    assert qa.antigravity_session_id(str(tr)) == cid
+    mine, prob = qa.self_transcripts([str(tr)], "请清理已经完工的旧会话缓存目录并释放空间", None)
+    assert prob is None and str(tr) in mine
+
+    # .tempmediaStorage 与 orca-updater 落在 TIER1 登记内
+    tm = tmp_path / "Library/Application Support/orca/agy-sessions/abcd1234/brain" / cid / ".tempmediaStorage"
+    tm.mkdir(parents=True)
+    upd = tmp_path / "Library/Caches/orca-updater"
+    upd.mkdir(parents=True)
+    monkeypatch.setattr(triage, "TIER1", [
+        ("Orca 更新包与浏览器缓存", [str(tmp_path / "Library/Caches/orca-updater")], "n", 24),
+        ("Antigravity 临时媒体缓存 (.tempmediaStorage)",
+         [str(tmp_path / "Library/Application Support/orca/agy-sessions/*/brain/*/.tempmediaStorage")], "n", 24),
+    ])
+    assert qa.known_regenerable(str(tm)) is True
+    assert qa.known_regenerable(str(upd)) is True
+    assert qa.known_regenerable(str(tmp_path / "Library/Application Support/orca/agy-sessions/abcd1234/brain" / cid)) is False

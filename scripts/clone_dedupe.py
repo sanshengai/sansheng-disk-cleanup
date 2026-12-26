@@ -24,16 +24,22 @@ SKIP_DIRS = {".git", "node_modules", ".venv", "__pycache__"}
 # 不处理：同步/系统库目录（改 inode 会让同步客户端重传或损坏库）
 UNSAFE_RX = re.compile(r"/Library/|\.photoslibrary/|\.app/|/Mobile Documents/|/CloudStorage/|\.sparsebundle/")
 # 保留端优先级：越靠前越该留（成品库 > 一般项目目录 > 交付/分发暂存 > 工作树/临时）
-LOW_RX = [re.compile(r) for r in (r"/_workspace/worktrees/|/worktrees/", r"/(tmp|temp|cache|_workspace)/", r"publish|distribut|分发|-xhs-|-bilibili-|-youtube-",
+LOW_RX = [re.compile(r) for r in (r"/_workspace/worktrees/|/worktrees/|/orca/workspaces/", r"/(tmp|temp|cache|_workspace)/", r"publish|distribut|分发|-xhs-|-bilibili-|-youtube-",
                                   r"交付|deliver")]
 HIGH_RX = re.compile(r"成品库|/final/|/成品/")
 
 
-def keeper_rank(p):
+def keeper_rank(p, base=None):
     """数值越小越优先保留：成品库(0) < 一般目录(1) < 交付(2) < 分发暂存(3) < 临时/_workspace(4) < 工作树(5)；同档取路径短的。
-    落在“低优先”位置的副本即使名字含“成品库”也不当保留端（工作树里的成品库副本不该胜过主仓那份）。"""
-    low = next((i for i, rx in enumerate(LOW_RX) if rx.search(p)), None)
-    tier = (2 + len(LOW_RX) - 1 - low) if low is not None else (0 if HIGH_RX.search(p) else 1)
+    落在“低优先”位置的副本即使名字含“成品库”也不当保留端（工作树里的成品库副本不该胜过主仓那份）。
+    传入 base（如扫描根公共前缀）时在相对路径上匹配规则，避免外层沙箱/临时根含 /tmp/ 干扰排序。"""
+    target = p
+    if base:
+        b = base.rstrip("/")
+        if p.startswith(b + "/"):
+            target = p[len(b):]
+    low = next((i for i, rx in enumerate(LOW_RX) if rx.search(target)), None)
+    tier = (2 + len(LOW_RX) - 1 - low) if low is not None else (0 if HIGH_RX.search(target) else 1)
     return (tier, len(p), p)
 
 
@@ -124,6 +130,10 @@ def ident(p):
 def plan(roots, min_bytes, out):
     groups = []
     shared_n = shared_bytes = 0
+    try:
+        rank_base = os.path.commonpath([os.path.abspath(r) for r in roots]) if roots else None
+    except ValueError:
+        rank_base = None
     for size, ps in sorted(collect(roots, min_bytes).items(), key=lambda x: -x[0]):
         if len(ps) < 2:
             continue
@@ -136,7 +146,7 @@ def plan(roots, min_bytes, out):
         for h, grp in byh.items():
             if len(grp) < 2:
                 continue
-            grp.sort(key=keeper_rank)
+            grp.sort(key=lambda x: keeper_rank(x, rank_base))
             keep = grp[0]
             kid = ident(keep)
             dups, shared = [], []

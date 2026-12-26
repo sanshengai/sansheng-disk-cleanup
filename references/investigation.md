@@ -7,7 +7,7 @@ python3 scripts/triage.py --out /tmp/sansheng-triage/now [--prev 上次/triage.j
 ```
 
 - 默认纯只读，输出 `triage.md` 和 `triage.json`，不写家目录。
-- 分六块呈现：**整卷对账与系统隐患自检**（免 `sudo` 核对 `/bin/df` vs 顶层可见占用、Purgeable、本地快照、Spotlight 健康度、`.fseventsd` 与已删未释放幽灵大文件）、**第 1 档可再生缓存**（白名单 + 无进程占用 + 静默期无写入；Chrome 启动克隆自动按 APFS 物理块去重估算真实可释放量）、**第 2 档可移除工作树**（HEAD 已在远端/无未提交/无占用）、**AI Agent 会话与历史**（独立只读盘点，哪怕单目录低于 `--min-gb` 也会出现）、**第 3 档需判断大目录与本地模型**（含 HuggingFace `hub/blobs` 共享权重软链解析、孤立权重及 Ollama / LM Studio / Whisper / PyTorch / ModelScope）、**保留/受保护**。
+- 分七块呈现：**整卷对账与系统隐患自检**（免 `sudo` 核对 `/bin/df` vs 顶层可见占用、Purgeable、本地快照、Spotlight 健康度、`.fseventsd` 与已删未释放幽灵大文件；通过 `getconf DARWIN_USER_TEMP_DIR` 还原真实每用户 `T/X/C`，不被宿主覆写的 `TMPDIR` 遮蔽）、**第 1 档可再生缓存**（白名单 + 无进程占用 + 静默期无写入；含 Chrome 启动克隆 APFS 物理块去重、Orca 更新/浏览器缓存与 Antigravity `.tempmediaStorage` 临时媒体缓存）、**第 2 档可移除工作树**（HEAD 已在远端/无未提交/无占用）、**Orca 托管工作树与自动清理策略**（检测到 Orca 时只读查询 `orca worktree ps` 与 `orca workspace cleanup rules`，不把托管工作树交给裸 `git worktree remove`）、**AI Agent 会话与历史**（独立只读盘点，哪怕单目录低于 `--min-gb` 也会出现）、**第 3 档需判断大目录与本地模型**（含 HuggingFace `hub/blobs` 共享权重软链解析、孤立权重及 Ollama / LM Studio / Whisper / PyTorch / ModelScope）、**保留/受保护**。
 - 追求极速初查时可加 `--no-dups --no-video --no-volume-audit`；查空间暴涨原因时传 `--prev <上次 triage.json>`，自动列出新增与增长目录并核对 `/bin/df` 差额。
 
 ## 2. 自由深查（发挥模型推理）
@@ -35,6 +35,7 @@ python3 scripts/triage.py --out /tmp/sansheng-triage/now [--prev 上次/triage.j
 - **绝不背后硬删活跃任务目录**：检查目标目录的最新 `mtime`、进程打开句柄（`lsof`）与同源会话状态；仍在运行的任务哪怕占了几十 GB，也不要直接替它删现场。
 - **谁产谁自清**：若某个仍在运行的会话攒了大量旧轮次过程件，整理出它的白名单与旧轮次清单，给用户一段可直接发给那个会话的简短自清指令，由生产者自己按内部状态收尾。
 - **只清确认已停摆的旧阶段**：经核实已结束、无进程占用且过了静默期的旧阶段或已交付过程件，才纳入本轮 `quick_act.py` 执行清单。
+- **Orca 托管工作树走原生命令**：每个非稀疏 `git worktree` 都会在磁盘上独立占一份完整仓库体积（非 APFS 克隆）；确认移除已完工且已合并的 Orca 工作树时，应使用 `orca worktree rm --worktree <address> --json`，不要绕过 Orca 直接 `git worktree remove` 或删目录。若 Orca 自动清理规则全关，可向用户提供只读 `orca workspace cleanup preview --json`，由用户决定是否开启。
 
 ## 5. 本机配置（可选，不进公开仓）
 

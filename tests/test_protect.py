@@ -137,3 +137,47 @@ def test_home_problem_detects_mismatch(fake_home, monkeypatch):
     assert protect.home_problem() is None
     monkeypatch.setenv("HOME", "/")
     assert protect.home_problem() is not None
+
+
+def test_orca_core_vault_dbs_and_session_dir_boundaries(fake_home, monkeypatch):
+    # 正例：Orca 密钥、保险库与全局共享库硬保护，父目录标为 ancestor
+    for rel in (
+        "Library/Application Support/orca/ai-vault/secrets.enc",
+        "Library/Application Support/orca/orca-e2ee-keypair.json",
+        "Library/Application Support/orca/agent-session-authority.key",
+        "Library/Application Support/orca/agent-session-domain.db",
+        "Library/Application Support/orca/agent-session-domain.db-wal",
+        "Library/Application Support/orca/orchestration.db",
+        "Library/Application Support/orca/agent-session-journal.db",
+        "Library/Application Support/orca/bot-items.sqlite",
+    ):
+        p = str(fake_home / rel)
+        assert protect.protected_reason(p) is not None, rel
+        assert protect.protection_kind(p) == "self", rel
+    assert protect.protection_kind(str(fake_home / "Library/Application Support/orca")) == "ancestor"
+
+    # 反例：Orca 可评估会话/草稿/缓存目录不误拦
+    for rel in (
+        "Library/Application Support/orca/agy-sessions/abc123/brain/old-uuid/.tempmediaStorage",
+        "Library/Application Support/orca/chat-scratch/old-hash",
+        "Library/Application Support/orca/Cache",
+        "Library/Caches/orca-updater",
+    ):
+        assert protect.protected_reason(str(fake_home / rel)) is None, rel
+
+    # 当前 Orca 会话 ID 与 ORCA_CHAT_SCRATCH_DIR 保护（空值与家目录外值忽略）
+    monkeypatch.setenv("ORCA_AGENT_SESSION_ID", "orca-sess-12345678")
+    scratch_cur = fake_home / "Library/Application Support/orca/chat-scratch/active-hash"
+    scratch_old = fake_home / "Library/Application Support/orca/chat-scratch/idle-hash"
+    monkeypatch.setenv("ORCA_CHAT_SCRATCH_DIR", str(scratch_cur))
+    assert "orca-sess-12345678" in protect.current_session_ids()
+    assert protect.protected_reason(str(fake_home / "work/orca-sess-12345678/out")) is not None
+    assert protect.protection_kind(str(scratch_cur)) == "self"
+    assert protect.protection_kind(str(scratch_cur / "file.txt")) == "self"
+    assert protect.protection_kind(str(scratch_cur.parent)) == "ancestor"
+    assert protect.protected_reason(str(scratch_old)) is None
+
+    monkeypatch.setenv("ORCA_CHAT_SCRATCH_DIR", "/tmp/outside-home")
+    assert protect.current_session_dirs() == []
+    monkeypatch.delenv("ORCA_CHAT_SCRATCH_DIR", raising=False)
+    assert protect.current_session_dirs() == []

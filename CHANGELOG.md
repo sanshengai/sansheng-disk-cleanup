@@ -2,6 +2,19 @@
 
 ## [未发布]
 
+原生适配 Orca 多工作树与隔离会话环境，并自动识别 Antigravity `.tempmediaStorage` 临时媒体解码缓存；同时修正在多会话宿主覆写 `TMPDIR` 场景下漏扫真实 macOS 临时目录的问题 -- 全部向后兼容，未安装 Orca 时零干扰。
+
+**新增**
+
+- **Orca 托管工作树与自动清理策略只读体检**：检测到 Orca 环境时，`triage.py` 只读查询 `orca worktree ps --json` 与 `orca workspace cleanup rules --json`，单列各托管工作树的磁盘占用、运行态与远端合并状态，阻止对托管工作树直接生成裸 `git worktree remove` 命令，仅在确认闲置且已合并后提供原生 `orca worktree rm` 建议，并提示当前自动清理规则开关状态。
+- **Orca 会话目录、缓存与硬保护边界**：`protect.py` 新增硬保护 Orca 保险库、端到端密钥、全局共享 SQLite 数据库（`agent-session-domain.db*`、`orchestration.db*`、`agent-session-journal.db*`、`bot-items.sqlite*`）及当前会话的 `ORCA_AGENT_SESSION_ID` / `ORCA_CHAT_SCRATCH_DIR`；`triage.py` 纳入 Orca 隔离会话目录（`agy-sessions/`、`chat-scratch/`、`agent-session-attachments/`）及退出后可再生的更新包与浏览器/GPU 缓存；`quick_act.py` 将 Orca 隔离会话记录纳入并发防误删检索。
+- **Antigravity `.tempmediaStorage` 临时媒体缓存识别**：将独立 Antigravity 与 Orca 隔离会话下已结束、无打开句柄且满 24 小时静默期的 `brain/*/.tempmediaStorage` 临时解码媒体缓存纳入第 1 档可再生缓存，不影响对话正文、生成产物与原始素材。
+
+**修复**
+
+- **修正宿主覆写 `TMPDIR` 时漏扫 macOS 真实临时目录**：`triage.py` 在 macOS 上通过 `getconf DARWIN_USER_TEMP_DIR` 解析真实每用户 `/var/folders/.../T`（及同级 `X`/`C`），避免多会话宿主把 `TMPDIR` 重定向到 `/tmp/*` 后漏扫视频抽帧缓存、包编译缓存与 Chrome 启动克隆。
+- **修正隔离临时目录下测试运行兼容性**：新增公共测试夹具自动隔离宿主会话环境变量与嵌套 `/private/tmp` 临时路径，使套件在 Orca 等受管沙箱内开箱全绿，不放宽任何生产保护规则。
+
 ## [1.2.0] -- 2026-12-18
 
 新增免 `sudo` 整卷对账与系统隐患自检，一键看清是否存在 Spotlight 异常索引、APFS 快照或幽灵大文件等隐藏占用，同时修准 Chrome 启动克隆、HuggingFace 共享权重与包缓存引用的计量和判定 -- 全部向后兼容现有配置与命令。

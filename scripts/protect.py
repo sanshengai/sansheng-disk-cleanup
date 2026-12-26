@@ -29,6 +29,14 @@ HOME_RULES = [
     (".ssh", True), (".gnupg", True), (".aws", True), (".config", True), (".netrc", True),
     (".claude.json", True), (".claude/projects/*/memory", True),
     (".codex/auth.json", True), (".codex/state*.sqlite*", True), (".codex/thread_history*.sqlite*", True),
+    # Orca 密钥、保险库与全局共享数据库（严禁直删）
+    ("Library/Application Support/orca/ai-vault", True),
+    ("Library/Application Support/orca/orca-e2ee-keypair.json", True),
+    ("Library/Application Support/orca/agent-session-authority.key", True),
+    ("Library/Application Support/orca/agent-session-domain.db*", True),
+    ("Library/Application Support/orca/orchestration.db*", True),
+    ("Library/Application Support/orca/agent-session-journal.db*", True),
+    ("Library/Application Support/orca/bot-items.sqlite*", True),
     # iOS 设备备份，可能是唯一一份备份，删了无法重来
     ("Library/Application Support/MobileSync", True),
     # 废纸篓目录本身不可删；其内文件不经本工具清空，统一保护
@@ -54,7 +62,8 @@ VOLUME_META = (
 # Claude Code 会话临时目录：TMP_BASE/claude-<uid>。测试用 monkeypatch 覆盖 TMP_BASE，生产里是固定值。
 # 其下的会话子目录允许清理；根本身、TMP_BASE 其他内容、当前会话（环境变量里的会话 id）一律保护。
 TMP_BASE = "/private/tmp"
-SESSION_ENV_VARS = ("CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
+SESSION_ENV_VARS = ("CLAUDE_SESSION_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID", "ORCA_AGENT_SESSION_ID")
+SESSION_DIR_ENV_VARS = ("ORCA_CHAT_SCRATCH_DIR",)
 
 # 只保护目录本身及其直接子项，深层子目录可由用户点名
 SHALLOW = ["Movies"]
@@ -80,6 +89,20 @@ def current_session_ids():
         v = os.environ.get(k, "").strip()
         if len(v) >= 8 and v not in out:
             out.append(v)
+    return out
+
+
+def current_session_dirs():
+    """当前会话专用临时工作目录（如 Orca 导出的 ORCA_CHAT_SCRATCH_DIR；仅接受家目录下的具体子目录）。"""
+    out = []
+    home_cf = HOME.casefold().rstrip("/") + "/"
+    for k in SESSION_DIR_ENV_VARS:
+        v = os.environ.get(k, "").strip()
+        if not v:
+            continue
+        for cand in dict.fromkeys((lexical(v), real(v))):
+            if cand.casefold().startswith(home_cf) and cand not in out:
+                out.append(cand)
     return out
 
 
@@ -204,6 +227,13 @@ def _reasons(p, profile=None):
     for sid in current_session_ids():
         if sid.casefold() in cf:
             yield "self", "当前会话正在用的目录（会话 id）"
+            break
+    for sdir in current_session_dirs():
+        if _within(p, sdir):
+            yield "self", "当前会话正在用的临时工作目录（ORCA_CHAT_SCRATCH_DIR）"
+            break
+        if _within(sdir, p):
+            yield "ancestor", "包含当前会话临时工作目录（ORCA_CHAT_SCRATCH_DIR）"
             break
     if cf == HOME.casefold():
         yield "self", "家目录本身"

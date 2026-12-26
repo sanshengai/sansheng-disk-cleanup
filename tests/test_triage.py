@@ -997,3 +997,93 @@ def test_volume_audit_parsers_and_render():
     md = "\n".join(triage.render_volume_audit(va))
     assert "整卷对账与系统隐患自检" in md and "sudo /usr/bin/du -xsh" in md and "deleted-big.log" in md
     assert triage.render_volume_audit(None) == []
+
+
+def test_orca_support_app_rules_tier1_sessions_worktrees_and_render(tmp_path, monkeypatch):
+    """Orca 适配：App 运行识别、更新/临时媒体缓存白名单、会话盘点、托管工作树护栏及渲染（含无 Orca 空输入）。"""
+    # 1. APP_RULES 识别 Orca 运行状态
+    procs = ["/Applications/Orca.app/Contents/MacOS/Orca"]
+    assert triage.app_running_for("/Users/a/Library/Caches/orca-updater", procs) == "Orca"
+    assert triage.app_running_for("/Users/a/Library/Application Support/orca/GPUCache", procs) == "Orca"
+    assert triage.app_running_for("/Users/a/Library/Caches/orca-updater", []) is None
+
+    # 2. TIER1 包含 Orca 缓存与双路径 .tempmediaStorage
+    globs = [g for _, gs, _, _ in triage.TIER1 for g in gs]
+    assert any(g.endswith("/Library/Caches/orca-updater") for g in globs)
+    assert any(g.endswith("/brain/*/.tempmediaStorage") and "antigravity-cli" in g for g in globs)
+    assert any(g.endswith("/brain/*/.tempmediaStorage") and "orca/agy-sessions" in g for g in globs)
+
+    # 3. agent_sessions 盘点 Orca agy-sessions / chat-scratch / shared_db
+    home = tmp_path / "home"
+    (home / "Library/Application Support/orca/agy-sessions/h1/brain/u1").mkdir(parents=True)
+    (home / "Library/Application Support/orca/agy-sessions/h1/brain/u1/a.bin").write_bytes(b"x" * 2048)
+    (home / "Library/Application Support/orca/chat-scratch/h1").mkdir(parents=True)
+    (home / "Library/Application Support/orca/chat-scratch/h1/b.bin").write_bytes(b"x" * 2048)
+    db = home / "Library/Application Support/orca/agent-session-domain.db"
+    db.write_bytes(b"x" * 2048)
+    rows = triage.agent_sessions(home=str(home), procs=procs, min_mb=0, size_fn=lambda p: 4096)
+    tools = {(r["tool"], r["shared_db"]) for r in rows}
+    assert ("Orca (Antigravity)", False) in tools
+    assert ("Orca (临时草稿)", False) in tools
+    assert ("Orca (共享库)", True) in tools
+
+    # 4. 无 Orca 环境时 orca_snapshot 返回 None，render_orca_workspaces 输出空列表
+    empty_home = tmp_path / "no_orca_home"
+    empty_home.mkdir()
+    assert triage.orca_snapshot(home=str(empty_home), cli="") is None
+    assert triage.render_orca_workspaces(None) == []
+
+    # 5. Orca 托管工作树绝不进裸 git worktree remove（tier2），而是保留并附带原生 orca worktree rm
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "a.txt").write_text("x")
+    _git(repo, "add", "-A")
+    _git(repo, "-c", "user.email=a@b", "-c", "user.name=a", "commit", "-qm", "init")
+    wt = tmp_path / "orca-wt-clean"
+    _git(repo, "worktree", "add", "-b", "feat-orca", str(wt))
+    ctx = _ctx(tmp_path)
+    ctx.orca = {
+        "ps_ok": True,
+        "by_path": {
+            os.path.realpath(str(wt)): {
+                "display_name": "orca-wt-clean",
+                "status": "inactive",
+                "address": "wt:local:demo",
+                "agents": [],
+                "path": str(wt),
+            }
+        },
+        "cleanup_rules": {
+            "orchestrationWorkers": {"enabled": False},
+            "merged": {"enabled": False},
+            "inactive": {"enabled": False},
+        },
+    }
+    monkeypatch.setattr(triage, "find_repos", lambda _ctx: [str(repo)])
+    monkeypatch.setattr(triage.Ctx, "size", lambda self, path: 2 * triage.GB)
+    monkeypatch.setattr(triage.Ctx, "open_under", lambda self, path: 0)
+    monkeypatch.setattr(triage.Ctx, "recent_write", lambda self, path, hours=None: False)
+    monkeypatch.setattr(triage.Ctx, "keep_reason", lambda self, path: None)
+    orig_run = triage.run
+
+    def fake_run(cmd, timeout=60, cwd=None):
+        if "merge-base" in cmd:
+            return 0, "", ""
+        return orig_run(cmd, timeout=timeout, cwd=cwd)
+
+    monkeypatch.setattr(triage, "run", fake_run)
+    t2, keep, _ = triage.worktrees(ctx)
+    assert t2 == []
+    assert len(keep) == 1 and keep[0]["orca_managed"] is True
+    assert "orca worktree rm --worktree wt:local:demo --json" == keep[0]["orca_rm_command"]
+    md_orca = "\n".join(triage.render_orca_workspaces(dict(ctx.orca, worktrees=keep)))
+    assert "Orca 托管工作树与自动清理策略" in md_orca
+    assert "orca worktree rm --worktree wt:local:demo --json" in md_orca
+    assert "当前全部关闭" in md_orca
+
+
+def test_darwin_user_temp_dir_falls_back_when_non_darwin(monkeypatch, tmp_path):
+    monkeypatch.setattr(triage.sys, "platform", "linux")
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
+    assert triage.darwin_user_temp_dir() == os.path.realpath(str(tmp_path))

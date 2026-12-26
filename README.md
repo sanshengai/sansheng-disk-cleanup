@@ -28,9 +28,9 @@ Codex、Claude Code、Antigravity、Cursor 跑了几个月，磁盘动辄暴涨�
 运行只读的 `scripts/triage.py`，几分钟内把整机占用分清：
 
 - **整卷对账与系统隐患自检（免 `sudo`）**：自动对比 `/bin/df` 数据卷已用与顶层可见占用，并核查 macOS Purgeable 可清除空间、APFS 本地快照、Spotlight 索引健康度、`.fseventsd` 元数据与 `lsof +L1` 已删未释放幽灵大文件；遇到系统黑盒差额偏大时给出只读 `sudo du` 排查命令卡。
-- **第 1 档可再生缓存**：白名单缓存 + 无进程打开 + 静默期无写入（附先检查、再删除命令，App 运行中单独标出；Chrome 启动克隆残留自动按 APFS 物理块去重估算真实可释放量，避免上百 GB 虚报）。
-- **第 2 档可移除工作树**：核对 locked、未提交改动、进程占用与远端提交，给出 `git worktree remove`。
-- **AI Agent 会话与历史**：自动盘点 Claude Code、Codex、Antigravity、Grok、Cursor 的会话目录、生成图与共享数据库，和其余大目录一起纳入同一次对话决策；硬保护记忆与共享 SQLite 库。
+- **第 1 档可再生缓存**：白名单缓存 + 无进程打开 + 静默期无写入（附先检查、再删除命令，App 运行中单独标出；自动通过 `DARWIN_USER_TEMP_DIR` 还原真实每用户临时目录不被宿主覆写的 `TMPDIR` 遮蔽；Chrome 启动克隆残留按 APFS 物理块去重，并覆盖 Orca 更新/浏览器缓存与 Antigravity `.tempmediaStorage` 临时媒体缓存）。
+- **第 2 档可移除工作树与 Orca 托管工作树**：常规工作树核对 locked、未提交改动、进程占用与远端提交后给 `git worktree remove`；检测到 Orca 时只读查询 `orca worktree ps` 与 `orca workspace cleanup rules`，展示各工作树体积、运行态与未合并提交状态，仅对用户确认的闲置已合并项给出原生 `orca worktree rm` 命令。
+- **AI Agent 会话与历史**：自动盘点 Claude Code、Codex、Antigravity、Grok、Cursor 与 Orca（`agy-sessions` / `chat-scratch` / 附件与共享库）的会话目录、生成图与共享数据库，和其余大目录一起纳入同一次对话决策；硬保护记忆、保险库密钥与共享 SQLite 库。
 - **第 3 档本地模型、大目录、增长对比与重复副本**：覆盖 HuggingFace（含 `hub/blobs` 共享权重软链与孤立权重）、Ollama、LM Studio、Whisper、PyTorch、ModelScope 模型缓存；支持 `--prev` 对比历史体检列出暴涨来源并核对 `/bin/df` 差额；列出 ≥20 MB 的重复大文件分布。
 
 ### 2. 模型自由深查，对话里直接拍板
